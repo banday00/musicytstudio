@@ -67,13 +67,16 @@ function App() {
           outputFolder: store.renderSettings.outputFolder,
           outputFilename: store.renderSettings.outputFilename,
           backgroundImage: store.backgroundImage,
-          overlayVideo: store.overlayVideo,
+          overlayVideos: store.overlayVideos,
           fastMode: store.renderSettings.fastMode,
+          fps: store.renderSettings.fps,
+          kenBurns: store.renderSettings.kenBurns,
+          progressBar: store.renderSettings.progressBar,
           visualizer: store.renderSettings.visualizer,
         },
         eqBands: store.eqBands,
         backgroundImage: store.backgroundImage,
-        overlayVideo: store.overlayVideo,
+        overlayVideos: store.overlayVideos,
       };
       await saveProject(store.projectName, data);
       store.markClean();
@@ -83,7 +86,7 @@ function App() {
     } finally {
       setLoading(false);
     }
-  }, [store.projectName, store.tracks, store.renderSettings, store.eqBands, store.backgroundImage, store.overlayVideo]);
+  }, [store.projectName, store.tracks, store.renderSettings, store.eqBands, store.backgroundImage, store.overlayVideos]);
 
   const handleLoadProject = useCallback(async (name: string) => {
     setLoading(true);
@@ -95,7 +98,8 @@ function App() {
         renderSettings: data.renderSettings || {},
         eqBands: data.eqBands || {},
         backgroundImage: data.backgroundImage || null,
-        overlayVideo: data.overlayVideo || null,
+        overlayVideos: data.overlayVideos || [],
+        overlayVideo: (data as any).overlayVideo || null, // backward compat
       });
     } catch (err) {
       console.error("Failed to load project:", err);

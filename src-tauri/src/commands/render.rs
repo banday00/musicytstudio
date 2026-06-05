@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -22,10 +23,14 @@ pub struct RenderSettings {
     pub output_folder: String,
     pub output_filename: String,
     pub background_image: Option<String>,
-    pub overlay_video: Option<String>,
+    pub overlay_video: Option<Vec<String>>,  // multiple footage videos
+    pub center_logo: Option<String>,
     pub eq_bands: HashMap<String, f64>,
     pub fast_mode: bool,
+    pub fps: Option<u32>,         // output framerate (24, 25, 30, 60)
     pub visualizer: String,
+    pub ken_burns: bool,
+    pub progress_bar: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -87,6 +92,81 @@ fn build_eq_filter(eq_bands: &HashMap<String, f64>) -> String {
 
 // Removed build_flare_filter
 
+/// Get video duration using ffprobe
+fn get_video_duration(path: &str) -> Result<f64, String> {
+    let mut cmd = Command::new("ffprobe");
+    cmd.args(&[
+        "-v", "quiet",
+        "-show_entries", "format=duration",
+        "-of", "csv=p=0",
+        path,
+    ]);
+
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(0x08000000);
+
+    let output = cmd.output().map_err(|e| format!("ffprobe error: {}", e))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .trim()
+        .parse::<f64>()
+        .map_err(|e| format!("Failed to parse duration from ffprobe output '{}': {}", stdout.trim(), e))
+}
+
+/// Build a concat file with randomly shuffled footage videos that fills the total audio duration.
+/// Returns the path to the generated concat file.
+fn build_footage_concat(
+    videos: &[String],
+    total_duration_secs: f64,
+    job_id: &str,
+) -> Result<PathBuf, String> {
+    if videos.is_empty() {
+        return Err("No footage videos provided".to_string());
+    }
+
+    // Get duration of each video via ffprobe
+    let mut video_durations: Vec<(String, f64)> = Vec::new();
+    for video_path in videos {
+        let dur = get_video_duration(video_path).unwrap_or(10.0); // fallback 10s if ffprobe fails
+        video_durations.push((video_path.clone(), dur));
+    }
+
+    // Build random sequence until we exceed total_duration_secs
+    let mut concat_content = String::new();
+    let mut accumulated = 0.0;
+    let video_count = video_durations.len();
+
+    // Simple pseudo-random: use job_id hash + iteration as seed
+    let mut seed: u64 = job_id.bytes().fold(0u64, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u64));
+
+    while accumulated < total_duration_secs {
+        // Fisher-Yates-ish shuffle using simple LCG
+        let mut indices: Vec<usize> = (0..video_count).collect();
+        for i in (1..indices.len()).rev() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let j = (seed >> 33) as usize % (i + 1);
+            indices.swap(i, j);
+        }
+
+        for idx in indices {
+            if accumulated >= total_duration_secs {
+                break;
+            }
+            let (ref path, dur) = video_durations[idx];
+            let formatted_path = path.replace("\\", "/").replace("'", "'\\''");
+            concat_content.push_str(&format!("file '{}'\n", formatted_path));
+            accumulated += dur;
+        }
+    }
+
+    let temp_dir = std::env::temp_dir().join("music-content-tool");
+    std::fs::create_dir_all(&temp_dir).map_err(|e| e.to_string())?;
+    let concat_file = temp_dir.join(format!("footage_concat_{}.txt", job_id));
+    std::fs::write(&concat_file, &concat_content).map_err(|e| e.to_string())?;
+
+    Ok(concat_file)
+}
+
 #[tauri::command]
 pub async fn start_render(
     app: AppHandle,
@@ -130,31 +210,56 @@ pub async fn start_render(
 
     // Add background image if available
     let has_bg = settings.background_image.as_ref().map_or(false, |p| std::path::Path::new(p).exists());
+    let output_fps = settings.fps.unwrap_or(30);
     if has_bg {
         if let Some(ref bg_image) = settings.background_image {
             args.extend_from_slice(&[
                 "-loop".to_string(), "1".to_string(),
+                "-framerate".to_string(), output_fps.to_string(),
                 "-i".to_string(), bg_image.clone(),
             ]);
         }
     } else {
-        // No background image — generate a black background
+        // No background image — generate a black background at output fps
         args.extend_from_slice(&[
             "-f".to_string(), "lavfi".to_string(),
-            "-i".to_string(), format!("color=c=black:s={}x{}:r=1", width, height),
+            "-i".to_string(), format!("color=c=black:s={}x{}:r={}", width, height, output_fps),
         ]);
     }
 
-    // Add overlay video if available
+    // Add overlay video(s) if available — build random concat footage
     let mut has_overlay = false;
-    if let Some(ref ovl_video) = settings.overlay_video {
-        if std::path::Path::new(ovl_video).exists() {
+    let mut overlay_idx = 2; // default
+    let mut footage_concat_file: Option<PathBuf> = None;
+    if let Some(ref ovl_videos) = settings.overlay_video {
+        let existing_videos: Vec<String> = ovl_videos
+            .iter()
+            .filter(|p| std::path::Path::new(p).exists())
+            .cloned()
+            .collect();
+        if !existing_videos.is_empty() {
+            let total_audio_secs = total_duration_ms / 1000.0;
+            let footage_file = build_footage_concat(&existing_videos, total_audio_secs, &job_id)?;
             args.extend_from_slice(&[
-                "-stream_loop".to_string(), "-1".to_string(),
-                "-i".to_string(), ovl_video.clone(),
+                "-f".to_string(), "concat".to_string(),
+                "-safe".to_string(), "0".to_string(),
+                "-an".to_string(),           // strip audio from footage (we only need video)
+                "-i".to_string(), footage_file.to_string_lossy().to_string(),
             ]);
+            footage_concat_file = Some(footage_file);
             has_overlay = true;
+            overlay_idx = args.iter().filter(|x| *x == "-i").count() - 1;
         }
+    }
+
+    // Add progress bar dummy video if available
+    let mut pb_idx = 0;
+    if settings.progress_bar {
+        args.extend_from_slice(&[
+            "-f".to_string(), "lavfi".to_string(),
+            "-i".to_string(), format!("color=c=white@0.7:s={}x12:r={}", width, output_fps),
+        ]);
+        pb_idx = args.iter().filter(|x| *x == "-i").count() - 1;
     }
 
     // Build filter complex
@@ -168,29 +273,47 @@ pub async fn start_render(
 
     let viz_filter = if has_viz {
         match settings.visualizer.as_str() {
-            "waveform" => format!("[a_viz]showwaves=s=800x150:colors=white:mode=cline[viz]"),
-            "eq_bars" => format!("[a_viz]showfreqs=s=800x200:mode=bar:colors=white|white:ascale=log:fscale=log[viz]"),
+            "waveform" => format!("[a_viz]showwaves=s=480x150:colors=white:mode=cline,format=yuva420p,colorkey=black:0.3:0.2[viz]"),
+            "eq_bars" => format!("[a_viz]showfreqs=s=480x200:mode=bar:colors=white|white:ascale=log:fscale=log,format=yuva420p,colorkey=black:0.3:0.2[viz]"),
             _ => String::new(),
         }
     } else {
         String::new()
     };
 
-    let mut video_filter = format!("[1:v]scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2,setsar=1", width, height, width, height);
+    let mut video_filter = if settings.ken_burns && has_bg {
+        // Ken Burns effect: scale, crop to aspect ratio, then zoompan.
+        format!("[1:v]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},zoompan=z='min(pzoom+0.00015,1.2)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={w}x{h}:fps={fps}", w=width, h=height, fps=output_fps)
+    } else {
+        // Ensure background matches output fps before any blending
+        format!("[1:v]fps={},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1", output_fps, w=width, h=height)
+    };
+    let mut current_bg = "[bg_scaled]";
+    video_filter.push_str(current_bg);
 
     if has_overlay {
-        video_filter.push_str("[bg_scaled];");
-        video_filter.push_str(&format!("[2:v]scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2,setsar=1[ovl_scaled];", width, height, width, height));
-        video_filter.push_str("[bg_scaled]format=gbrp[bg_rgb];[ovl_scaled]format=gbrp[ovl_rgb];[bg_rgb][ovl_rgb]blend=all_mode='screen':all_opacity=1,format=yuv420p");
+        // Normalize footage: match output fps + reset timestamps at clip boundaries
+        video_filter.push_str(&format!(";[{}:v]fps={},setpts=PTS-STARTPTS,scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2,setsar=1[ovl_scaled];", overlay_idx, output_fps, width, height, width, height));
+        // Use overlay instead of blend: overlay handles framerate sync properly
+        // Footage is placed full-screen on top of background
+        video_filter.push_str(&format!("{}[ovl_scaled]overlay=0:0:shortest=1,format=yuv420p[bg_with_overlay]", current_bg));
+        current_bg = "[bg_with_overlay]";
     }
 
     if has_viz {
-        video_filter.push_str("[bg_ready];");
+        video_filter.push_str(";");
         video_filter.push_str(&viz_filter);
-        video_filter.push_str(&format!(";[bg_ready][viz]overlay=(W-w)/2:H-h-100[vout]"));
-    } else {
-        video_filter.push_str("[vout]");
+        video_filter.push_str(&format!(";{current_bg}[viz]overlay=(W-w)/2:H-h-100[bg_with_viz]", current_bg=current_bg));
+        current_bg = "[bg_with_viz]";
     }
+
+    if settings.progress_bar {
+        let total_duration_sec = total_duration_ms / 1000.0;
+        video_filter.push_str(&format!(";{current_bg}[{}:v]overlay=x='-W+(W*(t/{}))':y=H-12[bg_with_pb]", pb_idx, total_duration_sec, current_bg=current_bg));
+        current_bg = "[bg_with_pb]";
+    }
+
+    video_filter.push_str(&format!(";{current_bg}format=yuv420p[vout]", current_bg=current_bg));
 
     let filter_complex = format!("{};{}", audio_filter, video_filter);
 
@@ -205,10 +328,14 @@ pub async fn start_render(
         "-c:v".to_string(), settings.encoder.clone(),
     ]);
 
-    // Ultra-Fast Mode: drop framerate to 2 FPS
+    // Output framerate: Ultra-Fast mode uses 2fps, otherwise use configured fps
     if settings.fast_mode && !has_viz {
         args.extend_from_slice(&["-r".to_string(), "2".to_string()]);
+    } else {
+        args.extend_from_slice(&["-r".to_string(), output_fps.to_string()]);
     }
+    // Force constant frame rate for smooth playback
+    args.extend_from_slice(&["-vsync".to_string(), "cfr".to_string()]);
 
     // Add encoder-specific presets
     match settings.encoder.as_str() {
@@ -319,8 +446,11 @@ pub async fn start_render(
             processes.remove(&job_id_done);
         }
 
-        // Cleanup concat file
+        // Cleanup concat files
         let _ = std::fs::remove_file(&concat_file);
+        if let Some(ref fc) = footage_concat_file {
+            let _ = std::fs::remove_file(fc);
+        }
 
         match exit_status {
             Ok(status) if status.success() => {

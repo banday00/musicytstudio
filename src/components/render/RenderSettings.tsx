@@ -9,6 +9,8 @@ import {
   HardDrive,
   Rocket,
   Activity,
+  ZoomIn,
+  MoveRight,
 } from "lucide-react";
 import { useProjectStore } from "../../store/useProjectStore";
 import { checkGpuAvailable, startRender } from "../../lib/tauri";
@@ -21,7 +23,7 @@ export function RenderSettings() {
     tracks,
     eqBands,
     backgroundImage,
-    overlayVideo,
+    overlayVideos,
     addRenderJob,
     projectName,
   } = useProjectStore();
@@ -106,10 +108,13 @@ export function RenderSettings() {
           output_folder: renderSettings.outputFolder,
           output_filename: filename,
           background_image: backgroundImage,
-          overlay_video: overlayVideo,
+          overlay_video: overlayVideos.length > 0 ? overlayVideos : null,
           eq_bands: eqBands,
           fast_mode: renderSettings.fastMode && renderSettings.visualizer === "none",
+          fps: renderSettings.fps,
           visualizer: renderSettings.visualizer,
+          ken_burns: renderSettings.kenBurns,
+          progress_bar: renderSettings.progressBar,
         },
       });
     } catch (err) {
@@ -117,7 +122,7 @@ export function RenderSettings() {
     } finally {
       setIsStarting(false);
     }
-  }, [tracks, renderSettings, eqBands, backgroundImage, overlayVideo, projectName, addRenderJob]);
+  }, [tracks, renderSettings, eqBands, backgroundImage, overlayVideos, projectName, addRenderJob]);
 
   const resolutions = [
     { value: "720p", label: "720p HD", detail: "1280×720" },
@@ -221,7 +226,7 @@ export function RenderSettings() {
             onClick={() => updateRenderSettings({ fastMode: false })}
           >
             <span className="text-xs font-semibold">High Quality</span>
-            <span className="text-[9px] opacity-60">Full 30fps + FX</span>
+            <span className="text-[9px] opacity-60">Full {renderSettings.fps}fps + FX</span>
           </button>
           <button
             className={`flex-1 flex flex-col items-center p-2.5 rounded-lg border transition-all ${
@@ -232,14 +237,42 @@ export function RenderSettings() {
             onClick={() => updateRenderSettings({ fastMode: true })}
           >
             <span className="text-xs font-semibold">Ultra-Fast</span>
-            <span className="text-[9px] opacity-60">2fps • No FX • 30x Faster</span>
+            <span className="text-[9px] opacity-60">2fps • No FX • Faster</span>
           </button>
         </div>
         {renderSettings.fastMode && renderSettings.visualizer !== "none" && (
           <p className="text-[10px] text-[var(--color-warning)] mt-2 leading-tight">
-            ⚠️ Ultra-Fast mode is ignored because a visualizer is active. Visualizers require 30 FPS.
+            ⚠️ Ultra-Fast mode is ignored because a visualizer is active. Visualizers require {renderSettings.fps} FPS.
           </p>
         )}
+      </div>
+
+      {/* FPS */}
+      <div>
+        <label className="text-[11px] font-medium text-[var(--color-text-muted)] uppercase tracking-wide mb-2 flex items-center gap-1.5">
+          <Monitor size={12} /> Frame Rate (FPS)
+        </label>
+        <div className="grid grid-cols-4 gap-2 mt-2">
+          {[
+            { value: 24, label: "24", detail: "Cinema" },
+            { value: 25, label: "25", detail: "PAL" },
+            { value: 30, label: "30", detail: "Standard" },
+            { value: 60, label: "60", detail: "Smooth" },
+          ].map((opt) => (
+            <button
+              key={opt.value}
+              className={`flex flex-col items-center p-2 rounded-lg border transition-all ${
+                renderSettings.fps === opt.value
+                  ? "border-[var(--color-accent)] bg-[var(--color-accent-dim)] text-[var(--color-accent-light)]"
+                  : "border-[var(--color-border)] bg-[var(--color-surface-0)] text-[var(--color-text-secondary)] hover:border-[var(--color-border-hover)]"
+              }`}
+              onClick={() => updateRenderSettings({ fps: opt.value })}
+            >
+              <span className="text-xs font-semibold">{opt.label}</span>
+              <span className="text-[9px] opacity-60">{opt.detail}</span>
+            </button>
+          ))}
+        </div>
       </div>
 
       {/* Visualizer */}
@@ -265,6 +298,49 @@ export function RenderSettings() {
               <span className="text-xs font-semibold">{viz.label}</span>
             </button>
           ))}
+        </div>
+      </div>
+
+      {/* Dynamic Effects */}
+      <div>
+        <label className="text-[11px] font-medium text-[var(--color-text-muted)] uppercase tracking-wide mb-2 flex items-center gap-1.5">
+          Dynamic Effects (Anti-Reused Content)
+        </label>
+        <div className="flex flex-col gap-2 mt-2">
+          <label className="flex items-center justify-between p-3 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-0)] cursor-pointer hover:border-[var(--color-border-hover)] transition-all">
+            <div className="flex items-center gap-3">
+              <div className="p-1.5 rounded-md bg-[var(--color-bg)]">
+                <ZoomIn size={14} className="text-[var(--color-accent)]" />
+              </div>
+              <div>
+                <div className="text-sm font-medium">Ken Burns Background</div>
+                <div className="text-[10px] text-[var(--color-text-muted)] mt-0.5">Slow zoom-in on the background image</div>
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              className="toggle toggle-accent"
+              checked={renderSettings.kenBurns}
+              onChange={(e) => updateRenderSettings({ kenBurns: e.target.checked })}
+            />
+          </label>
+          <label className="flex items-center justify-between p-3 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-0)] cursor-pointer hover:border-[var(--color-border-hover)] transition-all">
+            <div className="flex items-center gap-3">
+              <div className="p-1.5 rounded-md bg-[var(--color-bg)]">
+                <MoveRight size={14} className="text-[var(--color-success)]" />
+              </div>
+              <div>
+                <div className="text-sm font-medium">Track Progress Bar</div>
+                <div className="text-[10px] text-[var(--color-text-muted)] mt-0.5">Animated white line at the bottom of the video</div>
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              className="toggle toggle-accent"
+              checked={renderSettings.progressBar}
+              onChange={(e) => updateRenderSettings({ progressBar: e.target.checked })}
+            />
+          </label>
         </div>
       </div>
 
@@ -340,9 +416,9 @@ export function RenderSettings() {
             </span>
           </div>
           <div className="flex justify-between">
-            <span>Video Overlay</span>
-            <span className="text-[var(--color-text-secondary)] truncate max-w-[200px]" title={overlayVideo || "None"}>
-              {overlayVideo ? overlayVideo.split(/[/\\]/).pop() : "None"}
+            <span>Video Footage</span>
+            <span className="text-[var(--color-text-secondary)] truncate max-w-[200px]">
+              {overlayVideos.length > 0 ? `${overlayVideos.length} video${overlayVideos.length !== 1 ? 's' : ''}` : "None"}
             </span>
           </div>
           <div className="flex justify-between">

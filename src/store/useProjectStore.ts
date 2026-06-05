@@ -45,8 +45,10 @@ interface ProjectStore {
   // ==========================================
   backgroundImage: string | null;
   setBackgroundImage: (path: string | null) => void;
-  overlayVideo: string | null;
-  setOverlayVideo: (path: string | null) => void;
+  overlayVideos: string[];
+  addOverlayVideos: (paths: string[]) => void;
+  removeOverlayVideo: (path: string) => void;
+  clearOverlayVideos: () => void;
 
   // ==========================================
   // Render Queue
@@ -71,7 +73,8 @@ interface ProjectStore {
     renderSettings: Partial<RenderSettings>;
     eqBands: Record<string, number>;
     backgroundImage: string | null;
-    overlayVideo: string | null;
+    overlayVideos?: string[];
+    overlayVideo?: string | null; // backward compat
   }) => void;
   resetProject: () => void;
 }
@@ -87,9 +90,12 @@ const DEFAULT_RENDER_SETTINGS: RenderSettings = {
   outputFolder: "",
   outputFilename: "output.mp4",
   backgroundImage: null,
-  overlayVideo: null,
+  overlayVideos: [],
   eqBands: { ...DEFAULT_EQ },
   fastMode: false,
+  kenBurns: false,
+  progressBar: false,
+  fps: 30,
   visualizer: "none",
 };
 
@@ -156,8 +162,18 @@ export const useProjectStore = create<ProjectStore>((set) => ({
   // ==========================================
   backgroundImage: null,
   setBackgroundImage: (path) => set({ backgroundImage: path, isDirty: true }),
-  overlayVideo: null,
-  setOverlayVideo: (path) => set({ overlayVideo: path, isDirty: true }),
+  overlayVideos: [],
+  addOverlayVideos: (paths) =>
+    set((state) => ({
+      overlayVideos: [...state.overlayVideos, ...paths.filter((p) => !state.overlayVideos.includes(p))],
+      isDirty: true,
+    })),
+  removeOverlayVideo: (path) =>
+    set((state) => ({
+      overlayVideos: state.overlayVideos.filter((v) => v !== path),
+      isDirty: true,
+    })),
+  clearOverlayVideos: () => set({ overlayVideos: [], isDirty: true }),
 
   // ==========================================
   // Render Queue
@@ -203,15 +219,23 @@ export const useProjectStore = create<ProjectStore>((set) => ({
   // ==========================================
   // Hydrate / Reset
   // ==========================================
-  hydrateFromProject: (data) =>
+  hydrateFromProject: (data) => {
+    // Backward compat: old projects have overlayVideo as string
+    let videos: string[] = [];
+    if (data.overlayVideos && Array.isArray(data.overlayVideos)) {
+      videos = data.overlayVideos;
+    } else if (data.overlayVideo && typeof data.overlayVideo === 'string') {
+      videos = [data.overlayVideo];
+    }
     set({
       tracks: data.tracks,
       renderSettings: { ...DEFAULT_RENDER_SETTINGS, ...data.renderSettings },
       eqBands: { ...DEFAULT_EQ, ...data.eqBands },
       backgroundImage: data.backgroundImage,
-      overlayVideo: data.overlayVideo,
+      overlayVideos: videos,
       isDirty: false,
-    }),
+    });
+  },
   resetProject: () =>
     set({
       projectName: "Untitled Project",
@@ -220,7 +244,7 @@ export const useProjectStore = create<ProjectStore>((set) => ({
       renderSettings: { ...DEFAULT_RENDER_SETTINGS },
       eqBands: { ...DEFAULT_EQ },
       backgroundImage: null,
-      overlayVideo: null,
+      overlayVideos: [],
       renderJobs: [],
       activeTab: "image",
     }),

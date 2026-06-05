@@ -65,10 +65,13 @@ export interface StartRenderParams {
     output_folder: string;
     output_filename: string;
     background_image: string | null;
-    overlay_video: string | null;
+    overlay_video: string[] | null;
     eq_bands: Record<string, number>;
     fast_mode: boolean;
+    fps: number;
     visualizer: string;
+    ken_burns: boolean;
+    progress_bar: boolean;
   };
 }
 

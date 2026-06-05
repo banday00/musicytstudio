@@ -10,15 +10,24 @@ export interface TrackItem {
   format: string;   // MP3, WAV, FLAC, etc.
 }
 
+export interface FootageItem {
+  id: string;
+  path: string;
+  filename: string;
+}
+
 export interface RenderSettings {
   resolution: "720p" | "1080p" | "4k";
   encoder: string;          // "h264_nvenc" | "h264_qsv" | "libx264"
   outputFolder: string;
   outputFilename: string;
   backgroundImage: string | null;
-  overlayVideo: string | null;
+  overlayVideos: string[];   // multiple footage videos
   eqBands: Record<string, number>;
+  kenBurns: boolean;
+  progressBar: boolean;
   fastMode: boolean;
+  fps: number;              // output framerate (24, 25, 30, 60)
   visualizer: "none" | "waveform" | "eq_bars";
 }
 
@@ -100,7 +109,7 @@ export interface ProjectData {
   renderSettings: Omit<RenderSettings, "eqBands">;
   eqBands: Record<string, number>;
   backgroundImage: string | null;
-  overlayVideo: string | null;
+  overlayVideos: string[];
 }
 
 // ==========================================
