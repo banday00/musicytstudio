@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import { useProjectStore } from "./store/useProjectStore";
 import { listProjects, saveProject, loadProject, deleteProject, onRenderProgress } from "./lib/tauri";
+import { PreviewPlayer } from "./components/preview/PreviewPlayer";
 import { PlaylistBuilder } from "./components/playlist/PlaylistBuilder";
 import { ImagePicker } from "./components/assets/ImagePicker";
 import { OverlayVideoPicker } from "./components/assets/OverlayVideoPicker";
@@ -73,6 +74,12 @@ function App() {
           kenBurns: store.renderSettings.kenBurns,
           progressBar: store.renderSettings.progressBar,
           visualizer: store.renderSettings.visualizer,
+          visualizerPosition: store.renderSettings.visualizerPosition,
+          visualizerCustomX: store.renderSettings.visualizerCustomX,
+          visualizerCustomY: store.renderSettings.visualizerCustomY,
+          visualizerSize: store.renderSettings.visualizerSize,
+          visualizerColor: store.renderSettings.visualizerColor,
+          beatEffect: store.renderSettings.beatEffect,
         },
         eqBands: store.eqBands,
         backgroundImage: store.backgroundImage,
@@ -212,8 +219,11 @@ function App() {
       </aside>
 
       {/* ====== MAIN PANEL ====== */}
-      <main className="main-panel">
-        <PlaylistBuilder />
+      <main className="main-panel flex flex-col overflow-hidden">
+        <PreviewPlayer />
+        <div className="flex-1 overflow-y-auto min-h-0">
+          <PlaylistBuilder />
+        </div>
       </main>
 
       {/* ====== RIGHT PANEL ====== */}

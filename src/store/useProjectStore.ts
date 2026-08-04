@@ -5,8 +5,10 @@ import type {
   RenderJob,
   RenderProgress,
   EqPresetName,
+  BeatEffectSettings,
+  BeatEffectPreset,
 } from "../types";
-import { EQ_PRESETS } from "../types";
+import { EQ_PRESETS, BEAT_EFFECT_PRESETS, DEFAULT_BEAT_EFFECT } from "../types";
 
 interface ProjectStore {
   // ==========================================
@@ -60,6 +62,13 @@ interface ProjectStore {
   clearCompletedJobs: () => void;
 
   // ==========================================
+  // Beat Effect
+  // ==========================================
+  beatEffectPreset: BeatEffectPreset;
+  applyBeatPreset: (preset: BeatEffectPreset) => void;
+  updateBeatEffect: (settings: Partial<BeatEffectSettings>) => void;
+
+  // ==========================================
   // Sidebar
   // ==========================================
   activeTab: string;
@@ -96,7 +105,13 @@ const DEFAULT_RENDER_SETTINGS: RenderSettings = {
   kenBurns: false,
   progressBar: false,
   fps: 30,
+  beatEffect: { ...DEFAULT_BEAT_EFFECT },
   visualizer: "none",
+  visualizerPosition: "bottom",
+  visualizerCustomX: 50,
+  visualizerCustomY: 85,
+  visualizerSize: 100,
+  visualizerColor: "white",
 };
 
 export const useProjectStore = create<ProjectStore>((set) => ({
@@ -156,6 +171,35 @@ export const useProjectStore = create<ProjectStore>((set) => ({
       eqBands: { ...EQ_PRESETS[preset] },
       isDirty: true,
     }),
+
+  // ==========================================
+  // Beat Effect
+  // ==========================================
+  beatEffectPreset: "off" as BeatEffectPreset,
+  applyBeatPreset: (preset) =>
+    set((state) => {
+      if (preset === "custom") {
+        return { beatEffectPreset: "custom" };
+      }
+      const presetSettings = BEAT_EFFECT_PRESETS[preset];
+      return {
+        beatEffectPreset: preset,
+        renderSettings: {
+          ...state.renderSettings,
+          beatEffect: { ...presetSettings },
+        },
+        isDirty: true,
+      };
+    }),
+  updateBeatEffect: (settings) =>
+    set((state) => ({
+      renderSettings: {
+        ...state.renderSettings,
+        beatEffect: { ...state.renderSettings.beatEffect, ...settings },
+      },
+      beatEffectPreset: "custom" as BeatEffectPreset,
+      isDirty: true,
+    })),
 
   // ==========================================
   // Assets
@@ -227,12 +271,18 @@ export const useProjectStore = create<ProjectStore>((set) => ({
     } else if (data.overlayVideo && typeof data.overlayVideo === 'string') {
       videos = [data.overlayVideo];
     }
+    // Backward compat: old projects don't have beatEffect
+    const mergedSettings = { ...DEFAULT_RENDER_SETTINGS, ...data.renderSettings };
+    if (!mergedSettings.beatEffect) {
+      mergedSettings.beatEffect = { ...DEFAULT_BEAT_EFFECT };
+    }
     set({
       tracks: data.tracks,
-      renderSettings: { ...DEFAULT_RENDER_SETTINGS, ...data.renderSettings },
+      renderSettings: mergedSettings,
       eqBands: { ...DEFAULT_EQ, ...data.eqBands },
       backgroundImage: data.backgroundImage,
       overlayVideos: videos,
+      beatEffectPreset: mergedSettings.beatEffect.enabled ? "custom" : "off",
       isDirty: false,
     });
   },
@@ -246,6 +296,7 @@ export const useProjectStore = create<ProjectStore>((set) => ({
       backgroundImage: null,
       overlayVideos: [],
       renderJobs: [],
+      beatEffectPreset: "off" as BeatEffectPreset,
       activeTab: "image",
     }),
 }));

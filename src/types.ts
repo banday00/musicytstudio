@@ -16,6 +16,10 @@ export interface FootageItem {
   filename: string;
 }
 
+export type VisualizerShape = "none" | "waveform" | "eq_bars" | "circular" | "glowing_orb";
+export type VisualizerPosition = "bottom" | "center" | "top" | "custom";
+export type VisualizerColor = "white" | "cyan" | "pink" | "gold" | "purple" | "rainbow";
+
 export interface RenderSettings {
   resolution: "720p" | "1080p" | "4k";
   encoder: string;          // "h264_nvenc" | "h264_qsv" | "libx264"
@@ -28,10 +32,41 @@ export interface RenderSettings {
   progressBar: boolean;
   fastMode: boolean;
   fps: number;              // output framerate (24, 25, 30, 60)
-  visualizer: "none" | "waveform" | "eq_bars";
+  visualizer: VisualizerShape;
+  visualizerPosition: VisualizerPosition;
+  visualizerCustomX: number; // 0 to 100 (% of width)
+  visualizerCustomY: number; // 0 to 100 (% of height)
+  visualizerSize: number;    // 50 to 200 (% size)
+  visualizerColor: VisualizerColor;
+  beatEffect: BeatEffectSettings;
 }
 
 export type FlarePreset = "none" | "soft" | "hard" | "cinematic";
+
+// ==========================================
+// Beat Effect Types (Jedag-Jedug)
+// ==========================================
+
+export interface BeatEffectSettings {
+  enabled: boolean;
+  zoom: boolean;       // zoom pulse effect
+  flash: boolean;      // brightness flash effect
+  shake: boolean;      // camera shake effect
+  sensitivity: number; // 0.1–1.0 (lower = more beats detected)
+  intensity: number;   // 0.1–1.0 (effect strength)
+  decay: number;       // 5–20 (how fast effect fades, higher = shorter pulse)
+}
+
+export type BeatEffectPreset = "off" | "soft" | "hard" | "extreme" | "custom";
+
+export const BEAT_EFFECT_PRESETS: Record<Exclude<BeatEffectPreset, "custom">, BeatEffectSettings> = {
+  off:      { enabled: false, zoom: false, flash: false, shake: false, sensitivity: 0.5, intensity: 0.5, decay: 10 },
+  soft:     { enabled: true,  zoom: true,  flash: true,  shake: false, sensitivity: 0.7, intensity: 0.3, decay: 8 },
+  hard:     { enabled: true,  zoom: true,  flash: true,  shake: true,  sensitivity: 0.5, intensity: 0.6, decay: 12 },
+  extreme:  { enabled: true,  zoom: true,  flash: true,  shake: true,  sensitivity: 0.3, intensity: 0.9, decay: 15 },
+};
+
+export const DEFAULT_BEAT_EFFECT: BeatEffectSettings = { ...BEAT_EFFECT_PRESETS.off };
 
 export interface RenderJob {
   id: string;

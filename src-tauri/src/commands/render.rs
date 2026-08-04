@@ -29,8 +29,25 @@ pub struct RenderSettings {
     pub fast_mode: bool,
     pub fps: Option<u32>,         // output framerate (24, 25, 30, 60)
     pub visualizer: String,
+    pub visualizer_position: Option<String>,
+    pub visualizer_custom_x: Option<u32>,
+    pub visualizer_custom_y: Option<u32>,
+    pub visualizer_size: Option<u32>,
+    pub visualizer_color: Option<String>,
     pub ken_burns: bool,
     pub progress_bar: bool,
+    pub beat_effect: Option<BeatEffectConfig>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct BeatEffectConfig {
+    pub enabled: bool,
+    pub zoom: bool,
+    pub flash: bool,
+    pub shake: bool,
+    pub sensitivity: f64,   // 0.1–1.0 (lower = more beats detected)
+    pub intensity: f64,     // 0.1–1.0
+    pub decay: f64,         // 5–20
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -91,6 +108,226 @@ fn build_eq_filter(eq_bands: &HashMap<String, f64>) -> String {
 }
 
 // Removed build_flare_filter
+
+// ==========================================
+// Beat Effect: Audio Analysis & Expression Generation
+// ==========================================
+
+/// Analyze audio to extract per-frame RMS levels.
+/// Returns Vec<(timestamp_secs, rms_db)>
+fn analyze_audio_beats(concat_file: &std::path::Path, job_id: &str) -> Result<Vec<(f64, f64)>, String> {
+    let temp_dir = std::env::temp_dir().join("music-content-tool");
+    let analysis_file = temp_dir.join(format!("beat_analysis_{}.txt", job_id));
+
+    // Run FFmpeg to extract per-frame RMS levels (audio-only, very fast)
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(&[
+        "-y",
+        "-f", "concat",
+        "-safe", "0",
+        "-i", &concat_file.to_string_lossy(),
+        "-af", &format!(
+            "astats=metadata=1:reset=1,ametadata=mode=print:key=lavfi.astats.Overall.RMS_level:file={}",
+            analysis_file.to_string_lossy().replace('\\', "/")
+        ),
+        "-vn",
+        "-f", "null",
+        "-",
+    ]);
+
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(0x08000000);
+
+    let output = cmd.output().map_err(|e| format!("Beat analysis failed: {}", e))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("Beat analysis FFmpeg error: {}", stderr.chars().take(500).collect::<String>()));
+    }
+
+    // Parse the analysis file
+    let content = std::fs::read_to_string(&analysis_file)
+        .map_err(|e| format!("Failed to read analysis file: {}", e))?;
+    
+    let mut results: Vec<(f64, f64)> = Vec::new();
+    let mut current_time: Option<f64> = None;
+
+    for line in content.lines() {
+        let line = line.trim();
+        if line.starts_with("frame:") {
+            // Extract pts_time from the frame line
+            // Format: "frame:0    pts:0       pts_time:0.000000"
+            if let Some(pts_part) = line.split("pts_time:").nth(1) {
+                current_time = pts_part.trim().parse::<f64>().ok();
+            }
+        } else if line.starts_with("lavfi.astats.Overall.RMS_level=") {
+            if let Some(time) = current_time {
+                let rms_str = line.trim_start_matches("lavfi.astats.Overall.RMS_level=");
+                if let Ok(rms_db) = rms_str.parse::<f64>() {
+                    // Skip -inf values (silence)
+                    if rms_db.is_finite() && rms_db > -90.0 {
+                        results.push((time, rms_db));
+                    }
+                }
+                current_time = None;
+            }
+        }
+    }
+
+    // Cleanup analysis file
+    let _ = std::fs::remove_file(&analysis_file);
+
+    Ok(results)
+}
+
+/// Detect beats from RMS data using threshold-based peak detection.
+/// Returns Vec<f64> of beat timestamps in seconds.
+fn detect_beats(rms_data: &[(f64, f64)], sensitivity: f64) -> Vec<f64> {
+    if rms_data.is_empty() {
+        return Vec::new();
+    }
+
+    // Convert dB to linear amplitude
+    let amplitudes: Vec<(f64, f64)> = rms_data
+        .iter()
+        .map(|(t, db)| (*t, 10.0_f64.powf(*db / 20.0)))
+        .collect();
+
+    // Find max amplitude
+    let max_amp = amplitudes.iter().map(|(_, a)| *a).fold(0.0_f64, f64::max);
+    if max_amp < 1e-10 {
+        return Vec::new();
+    }
+
+    // Threshold: inverted sensitivity (lower sensitivity value = more beats detected)
+    let threshold = sensitivity * max_amp;
+
+    // Find peaks above threshold
+    let mut beats: Vec<f64> = Vec::new();
+    let min_gap = 0.1; // minimum 100ms between beats to avoid double-triggers
+
+    let mut i = 0;
+    while i < amplitudes.len() {
+        let (time, amp) = amplitudes[i];
+        if amp >= threshold {
+            // Find the peak in this beat region
+            let mut peak_time = time;
+            let mut peak_amp = amp;
+            let mut j = i + 1;
+            while j < amplitudes.len() {
+                let (t2, a2) = amplitudes[j];
+                if t2 - time > min_gap {
+                    break;
+                }
+                if a2 > peak_amp {
+                    peak_amp = a2;
+                    peak_time = t2;
+                }
+                j += 1;
+            }
+            beats.push(peak_time);
+            // Skip ahead past the gap
+            i = j;
+            while i < amplitudes.len() && amplitudes[i].0 - peak_time < min_gap {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    // Limit to 800 strongest beats to keep expression length manageable
+    if beats.len() > 800 {
+        // Re-sort by amplitude strength and take top 800
+        let mut beat_with_amp: Vec<(f64, f64)> = beats.iter().map(|t| {
+            let closest = amplitudes.iter()
+                .min_by(|a, b| (a.0 - t).abs().partial_cmp(&(b.0 - t).abs()).unwrap())
+                .map(|(_, a)| *a)
+                .unwrap_or(0.0);
+            (*t, closest)
+        }).collect();
+        beat_with_amp.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        beat_with_amp.truncate(800);
+        beat_with_amp.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        beats = beat_with_amp.iter().map(|(t, _)| *t).collect();
+    }
+
+    beats
+}
+
+/// Build zoompan zoom expression for beat-sync zoom pulse.
+/// Each beat creates a smooth triangle pulse: intensity * max(0, 1 - decay * |in_time - beat_time|)
+fn build_beat_zoom_expr(beats: &[f64], intensity: f64, decay: f64, ken_burns: bool) -> String {
+    if beats.is_empty() {
+        if ken_burns {
+            return "min(pzoom+0.00015,1.2)".to_string();
+        }
+        return "1".to_string();
+    }
+
+    let zoom_amount = intensity * 0.18; // max zoom factor (0.18 at intensity=1.0)
+    
+    // Build sum of pulse terms
+    // Each term: max(0, 1 - decay * abs(in_time - T))
+    let mut terms: Vec<String> = Vec::with_capacity(beats.len());
+    for beat_t in beats {
+        terms.push(format!("max(0,1-{}*abs(in_time-{:.3}))", decay, beat_t));
+    }
+
+    // Group terms in chunks to avoid excessively long single expressions
+    // FFmpeg can handle long expressions, but let's keep it readable
+    let beat_sum = terms.join("+");
+
+    if ken_burns {
+        // Combine Ken Burns slow zoom with beat pulses
+        format!("min(pzoom+0.00015,1.2)+{}*({})", zoom_amount, beat_sum)
+    } else {
+        format!("1+{}*({})", zoom_amount, beat_sum)
+    }
+}
+
+/// Build eq brightness expression for beat-sync flash effect.
+fn build_beat_flash_expr(beats: &[f64], intensity: f64, decay: f64) -> String {
+    if beats.is_empty() {
+        return "0".to_string();
+    }
+
+    let flash_amount = intensity * 0.3; // max brightness boost (0.3 at intensity=1.0)
+    let flash_decay = decay * 1.2; // flash fades slightly faster than zoom
+
+    let mut terms: Vec<String> = Vec::with_capacity(beats.len());
+    for beat_t in beats {
+        terms.push(format!("max(0,1-{}*abs(t-{:.3}))", flash_decay, beat_t));
+    }
+
+    format!("{}*({})", flash_amount, terms.join("+"))
+}
+
+/// Build crop expressions for beat-sync shake effect.
+/// Returns (x_expr, y_expr) for use in crop filter.
+fn build_beat_shake_exprs(beats: &[f64], intensity: f64, decay: f64, width: u32, height: u32) -> (String, String) {
+    if beats.is_empty() {
+        return (
+            format!("(iw-{})/2", width),
+            format!("(ih-{})/2", height),
+        );
+    }
+
+    let shake_px = (intensity * 12.0).round() as i32; // max shake pixels
+    let shake_decay = decay * 1.0;
+
+    let mut terms: Vec<String> = Vec::with_capacity(beats.len());
+    for beat_t in beats {
+        terms.push(format!("max(0,1-{}*abs(t-{:.3}))", shake_decay, beat_t));
+    }
+
+    let envelope = terms.join("+");
+
+    // Use sin/cos with high frequency for rapid shaking, modulated by beat envelope
+    let x_expr = format!("(iw-{})/2+{}*sin(45*t)*({})", width, shake_px, envelope);
+    let y_expr = format!("(ih-{})/2+{}*cos(38*t)*({})", height, (shake_px as f64 * 0.7).round() as i32, envelope);
+
+    (x_expr, y_expr)
+}
 
 /// Get video duration using ffprobe
 fn get_video_duration(path: &str) -> Result<f64, String> {
@@ -196,6 +433,60 @@ pub async fn start_render(
     let (width, height) = get_resolution(&settings.resolution);
     let eq_filter = build_eq_filter(&settings.eq_bands);
     
+    // Beat effect: analyze audio and detect beats if enabled
+    let beat_effect_active = settings.beat_effect.as_ref()
+        .map_or(false, |be| be.enabled && !settings.fast_mode);
+    
+    let beats: Vec<f64> = if beat_effect_active {
+        // Emit progress: analyzing beats
+        let _ = app.emit("render-progress", RenderProgress {
+            job_id: job_id.clone(),
+            progress: 0.0,
+            status: "rendering".to_string(),
+            eta_seconds: 0.0,
+            current_time_ms: 0.0,
+            total_duration_ms,
+            message: "Analyzing beats...".to_string(),
+        });
+
+        match analyze_audio_beats(&concat_file, &job_id) {
+            Ok(rms_data) => {
+                let sensitivity = settings.beat_effect.as_ref().unwrap().sensitivity;
+                let detected = detect_beats(&rms_data, sensitivity);
+                let _ = app.emit("render-progress", RenderProgress {
+                    job_id: job_id.clone(),
+                    progress: 0.0,
+                    status: "rendering".to_string(),
+                    eta_seconds: 0.0,
+                    current_time_ms: 0.0,
+                    total_duration_ms,
+                    message: format!("Found {} beats. Starting render...", detected.len()),
+                });
+                detected
+            }
+            Err(e) => {
+                // Fallback: continue without beat effects
+                let _ = app.emit("render-progress", RenderProgress {
+                    job_id: job_id.clone(),
+                    progress: 0.0,
+                    status: "rendering".to_string(),
+                    eta_seconds: 0.0,
+                    current_time_ms: 0.0,
+                    total_duration_ms,
+                    message: format!("Beat analysis failed ({}), rendering without effects...", e),
+                });
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    let be_config = settings.beat_effect.as_ref();
+    let has_beat_zoom = beat_effect_active && be_config.map_or(false, |c| c.zoom) && !beats.is_empty();
+    let has_beat_flash = beat_effect_active && be_config.map_or(false, |c| c.flash) && !beats.is_empty();
+    let has_beat_shake = beat_effect_active && be_config.map_or(false, |c| c.shake) && !beats.is_empty();
+    
     // Note: Visualizer handles fast_mode override, Overlay video is separate
 
     let output_path = std::path::Path::new(&settings.output_folder)
@@ -271,18 +562,21 @@ pub async fn start_render(
         format!("[0:a]{},aformat=fltp[aout]", eq_filter)
     };
 
-    let viz_filter = if has_viz {
-        match settings.visualizer.as_str() {
-            "waveform" => format!("[a_viz]showwaves=s=480x150:colors=white:mode=cline,format=yuva420p,colorkey=black:0.3:0.2[viz]"),
-            "eq_bars" => format!("[a_viz]showfreqs=s=480x200:mode=bar:colors=white|white:ascale=log:fscale=log,format=yuva420p,colorkey=black:0.3:0.2[viz]"),
-            _ => String::new(),
-        }
-    } else {
-        String::new()
-    };
 
-    let mut video_filter = if settings.ken_burns && has_bg {
-        // Ken Burns effect: scale, crop to aspect ratio, then zoompan.
+    let mut video_filter = if has_beat_zoom {
+        let be = be_config.unwrap();
+        let zoom_expr = build_beat_zoom_expr(&beats, be.intensity, be.decay, settings.ken_burns && has_bg);
+        if settings.ken_burns && has_bg {
+            // Ken Burns + Beat Zoom combined in zoompan
+            format!("[1:v]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},zoompan=z='{z}':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={w}x{h}:fps={fps}",
+                w=width, h=height, fps=output_fps, z=zoom_expr)
+        } else {
+            // Beat Zoom only via zoompan
+            format!("[1:v]fps={fps},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,zoompan=z='{z}':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={w}x{h}:fps={fps}",
+                fps=output_fps, w=width, h=height, z=zoom_expr)
+        }
+    } else if settings.ken_burns && has_bg {
+        // Ken Burns effect only: scale, crop to aspect ratio, then zoompan.
         format!("[1:v]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},zoompan=z='min(pzoom+0.00015,1.2)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={w}x{h}:fps={fps}", w=width, h=height, fps=output_fps)
     } else {
         // Ensure background matches output fps before any blending
@@ -301,10 +595,61 @@ pub async fn start_render(
     }
 
     if has_viz {
+        let viz_size_pct = settings.visualizer_size.unwrap_or(100);
+        let viz_w = (480.0 * viz_size_pct as f64 / 100.0).round() as u32;
+        let viz_h = (180.0 * viz_size_pct as f64 / 100.0).round() as u32;
+
+        let viz_color = match settings.visualizer_color.as_deref().unwrap_or("white") {
+            "cyan" => "0x06b6d4|0x06b6d4",
+            "pink" => "0xec4899|0xec4899",
+            "gold" => "0xeab308|0xeab308",
+            "purple" => "0xa855f7|0xa855f7",
+            "rainbow" => "red|yellow|green|cyan|blue|magenta",
+            _ => "white|white",
+        };
+
+        let viz_filter = match settings.visualizer.as_str() {
+            "waveform" => format!("[a_viz]showwaves=s={}x{}:colors={}:mode=cline,format=yuva420p,colorkey=black:0.3:0.2[viz]", viz_w, viz_h, viz_color.split('|').next().unwrap_or("white")),
+            "eq_bars" => format!("[a_viz]showfreqs=s={}x{}:mode=bar:colors={},format=yuva420p,colorkey=black:0.3:0.2[viz]", viz_w, viz_h, viz_color),
+            "circular" => format!("[a_viz]showfreqs=s={}x{}:mode=bar:colors={},format=yuva420p,colorkey=black:0.3:0.2[viz]", viz_w, viz_w, viz_color),
+            "glowing_orb" => format!("[a_viz]showfreqs=s={}x{}:mode=dot:colors={},format=yuva420p,colorkey=black:0.3:0.2[viz]", viz_w, viz_w, viz_color),
+            _ => String::new(),
+        };
+
+        let custom_x_pct = settings.visualizer_custom_x.unwrap_or(50);
+        let custom_y_pct = settings.visualizer_custom_y.unwrap_or(85);
+
         video_filter.push_str(";");
         video_filter.push_str(&viz_filter);
-        video_filter.push_str(&format!(";{current_bg}[viz]overlay=(W-w)/2:H-h-100[bg_with_viz]", current_bg=current_bg));
+        video_filter.push_str(&format!(
+            ";{current_bg}[viz]overlay=x='(W-w)*{x}/100':y='(H-h)*{y}/100'[bg_with_viz]",
+            current_bg=current_bg,
+            x=custom_x_pct,
+            y=custom_y_pct
+        ));
         current_bg = "[bg_with_viz]";
+    }
+
+    // Beat Effect: Flash (brightness pulse)
+    if has_beat_flash {
+        let be = be_config.unwrap();
+        let flash_expr = build_beat_flash_expr(&beats, be.intensity, be.decay);
+        video_filter.push_str(&format!(";{}eq=brightness='{}':eval=frame[bg_with_flash]", current_bg, flash_expr));
+        current_bg = "[bg_with_flash]";
+    }
+
+    // Beat Effect: Shake (camera shake via scale+crop)
+    if has_beat_shake {
+        let be = be_config.unwrap();
+        // Scale slightly larger (105%) then crop with shake offset
+        let shake_w = width;
+        let shake_h = height;
+        let scale_w = (width as f64 * 1.06).round() as u32;
+        let scale_h = (height as f64 * 1.06).round() as u32;
+        let (x_expr, y_expr) = build_beat_shake_exprs(&beats, be.intensity, be.decay, shake_w, shake_h);
+        video_filter.push_str(&format!(";{}scale={}:{}[bg_shake_scaled];", current_bg, scale_w, scale_h));
+        video_filter.push_str(&format!("[bg_shake_scaled]crop={}:{}:{}:{}[bg_with_shake]", shake_w, shake_h, x_expr, y_expr));
+        current_bg = "[bg_with_shake]";
     }
 
     if settings.progress_bar {

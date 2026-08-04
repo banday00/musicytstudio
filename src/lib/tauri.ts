@@ -70,8 +70,22 @@ export interface StartRenderParams {
     fast_mode: boolean;
     fps: number;
     visualizer: string;
+    visualizer_position: string;
+    visualizer_custom_x: number;
+    visualizer_custom_y: number;
+    visualizer_size: number;
+    visualizer_color: string;
     ken_burns: boolean;
     progress_bar: boolean;
+    beat_effect: {
+      enabled: boolean;
+      zoom: boolean;
+      flash: boolean;
+      shake: boolean;
+      sensitivity: number;
+      intensity: number;
+      decay: number;
+    } | null;
   };
 }
 

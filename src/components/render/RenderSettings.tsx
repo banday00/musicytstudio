@@ -11,10 +11,13 @@ import {
   Activity,
   ZoomIn,
   MoveRight,
+  Headphones,
+  Sliders,
+  Palette,
 } from "lucide-react";
 import { useProjectStore } from "../../store/useProjectStore";
 import { checkGpuAvailable, startRender } from "../../lib/tauri";
-import type { GpuInfo, RenderJob } from "../../types";
+import type { GpuInfo, RenderJob, BeatEffectPreset, VisualizerShape, VisualizerPosition, VisualizerColor } from "../../types";
 
 export function RenderSettings() {
   const {
@@ -26,6 +29,9 @@ export function RenderSettings() {
     overlayVideos,
     addRenderJob,
     projectName,
+    beatEffectPreset,
+    applyBeatPreset,
+    updateBeatEffect,
   } = useProjectStore();
 
   const [gpuInfo, setGpuInfo] = useState<GpuInfo | null>(null);
@@ -113,8 +119,22 @@ export function RenderSettings() {
           fast_mode: renderSettings.fastMode && renderSettings.visualizer === "none",
           fps: renderSettings.fps,
           visualizer: renderSettings.visualizer,
+          visualizer_position: renderSettings.visualizerPosition,
+          visualizer_custom_x: renderSettings.visualizerCustomX,
+          visualizer_custom_y: renderSettings.visualizerCustomY,
+          visualizer_size: renderSettings.visualizerSize,
+          visualizer_color: renderSettings.visualizerColor,
           ken_burns: renderSettings.kenBurns,
           progress_bar: renderSettings.progressBar,
+          beat_effect: renderSettings.beatEffect.enabled ? {
+            enabled: true,
+            zoom: renderSettings.beatEffect.zoom,
+            flash: renderSettings.beatEffect.flash,
+            shake: renderSettings.beatEffect.shake,
+            sensitivity: renderSettings.beatEffect.sensitivity,
+            intensity: renderSettings.beatEffect.intensity,
+            decay: renderSettings.beatEffect.decay,
+          } : null,
         },
       });
     } catch (err) {
@@ -275,30 +295,291 @@ export function RenderSettings() {
         </div>
       </div>
 
-      {/* Visualizer */}
+      {/* Visualizer Shapes & Manual Custom Positioning */}
       <div>
-        <label className="text-[11px] font-medium text-[var(--color-text-muted)] uppercase tracking-wide mb-2 flex items-center gap-1.5">
-          <Activity size={12} /> Visualizer (Bottom)
+        <label className="text-[11px] font-medium text-[var(--color-text-muted)] uppercase tracking-wide mb-2 flex items-center justify-between">
+          <span className="flex items-center gap-1.5"><Activity size={12} /> Visualizer Style & Position</span>
         </label>
-        <div className="grid grid-cols-3 gap-2 mt-2">
-          {[
-            { id: "none", label: "None" },
-            { id: "waveform", label: "Waveform" },
-            { id: "eq_bars", label: "EQ Bars" },
-          ].map((viz) => (
+        
+        {/* Shapes Selection Grid */}
+        <div className="grid grid-cols-3 gap-1.5 mt-2">
+          {([
+            { id: "none", label: "None", icon: "🚫" },
+            { id: "waveform", label: "Waveform", icon: "〰️" },
+            { id: "eq_bars", label: "Spectrum Bars", icon: "📊" },
+            { id: "circular", label: "Circular Spectrum", icon: "⭕" },
+            { id: "glowing_orb", label: "Glowing Orb", icon: "🔮" },
+          ] as { id: VisualizerShape; label: string; icon: string }[]).map((viz) => (
             <button
               key={viz.id}
               className={`flex flex-col items-center p-2 rounded-lg border transition-all ${
                 renderSettings.visualizer === viz.id
-                  ? "border-[var(--color-accent)] bg-[var(--color-accent-dim)] text-[var(--color-accent-light)]"
+                  ? "border-[var(--color-accent)] bg-[var(--color-accent-dim)] text-[var(--color-accent-light)] shadow-sm"
                   : "border-[var(--color-border)] bg-[var(--color-surface-0)] text-[var(--color-text-secondary)] hover:border-[var(--color-border-hover)]"
               }`}
-              onClick={() => updateRenderSettings({ visualizer: viz.id as "none" | "waveform" | "eq_bars" })}
+              onClick={() => updateRenderSettings({ visualizer: viz.id })}
             >
-              <span className="text-xs font-semibold">{viz.label}</span>
+              <span className="text-sm">{viz.icon}</span>
+              <span className="text-[10px] font-medium mt-0.5 text-center leading-tight">{viz.label}</span>
             </button>
           ))}
         </div>
+
+        {/* Visualizer Position & Color Customization Panel */}
+        {renderSettings.visualizer !== "none" && (
+          <div className="mt-3 p-3 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-0)] space-y-3">
+            {/* Position Preset Grid */}
+            <div>
+              <span className="text-[10px] font-medium text-[var(--color-text-muted)] uppercase tracking-wide flex items-center gap-1">
+                <Sliders size={10} /> Position Alignment
+              </span>
+              <div className="grid grid-cols-4 gap-1.5 mt-1.5">
+                {([
+                  { id: "bottom", label: "Bottom", defaultX: 50, defaultY: 85 },
+                  { id: "center", label: "Center", defaultX: 50, defaultY: 50 },
+                  { id: "top", label: "Top", defaultX: 50, defaultY: 15 },
+                  { id: "custom", label: "Custom", defaultX: renderSettings.visualizerCustomX, defaultY: renderSettings.visualizerCustomY },
+                ] as { id: VisualizerPosition; label: string; defaultX: number; defaultY: number }[]).map((pos) => (
+                  <button
+                    key={pos.id}
+                    className={`p-1.5 rounded border text-[10px] font-medium transition-all ${
+                      renderSettings.visualizerPosition === pos.id
+                        ? "border-[var(--color-accent)] bg-[var(--color-accent-dim)] text-[var(--color-accent-light)]"
+                        : "border-[var(--color-border)] bg-[var(--color-bg)] text-[var(--color-text-muted)] hover:border-[var(--color-border-hover)]"
+                    }`}
+                    onClick={() => {
+                      updateRenderSettings({
+                        visualizerPosition: pos.id,
+                        visualizerCustomX: pos.defaultX,
+                        visualizerCustomY: pos.defaultY,
+                      });
+                    }}
+                  >
+                    {pos.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Custom X & Y Position Sliders */}
+            <div className="space-y-2 pt-1 border-t border-[var(--color-border)]/50">
+              <div>
+                <div className="flex justify-between text-[10px] mb-1">
+                  <span className="text-[var(--color-text-muted)]">Position X (Horizontal)</span>
+                  <span className="font-mono text-[var(--color-text-secondary)]">{renderSettings.visualizerCustomX}%</span>
+                </div>
+                <input
+                  type="range"
+                  min="5"
+                  max="95"
+                  value={renderSettings.visualizerCustomX}
+                  onChange={(e) => updateRenderSettings({
+                    visualizerCustomX: parseInt(e.target.value),
+                    visualizerPosition: "custom",
+                  })}
+                  className="w-full h-1.5 bg-[var(--color-surface-2)] accent-[var(--color-accent)] rounded"
+                />
+              </div>
+
+              <div>
+                <div className="flex justify-between text-[10px] mb-1">
+                  <span className="text-[var(--color-text-muted)]">Position Y (Vertical)</span>
+                  <span className="font-mono text-[var(--color-text-secondary)]">{renderSettings.visualizerCustomY}%</span>
+                </div>
+                <input
+                  type="range"
+                  min="5"
+                  max="95"
+                  value={renderSettings.visualizerCustomY}
+                  onChange={(e) => updateRenderSettings({
+                    visualizerCustomY: parseInt(e.target.value),
+                    visualizerPosition: "custom",
+                  })}
+                  className="w-full h-1.5 bg-[var(--color-surface-2)] accent-[var(--color-accent)] rounded"
+                />
+              </div>
+            </div>
+
+            {/* Size / Scale Slider */}
+            <div className="pt-1 border-t border-[var(--color-border)]/50">
+              <div className="flex justify-between text-[10px] mb-1">
+                <span className="text-[var(--color-text-muted)]">Size Scale</span>
+                <span className="font-mono text-[var(--color-text-secondary)]">{renderSettings.visualizerSize}%</span>
+              </div>
+              <input
+                type="range"
+                min="50"
+                max="200"
+                step="5"
+                value={renderSettings.visualizerSize}
+                onChange={(e) => updateRenderSettings({ visualizerSize: parseInt(e.target.value) })}
+                className="w-full h-1.5 bg-[var(--color-surface-2)] accent-[var(--color-accent)] rounded"
+              />
+            </div>
+
+            {/* Color Palette Picker */}
+            <div className="pt-1 border-t border-[var(--color-border)]/50">
+              <span className="text-[10px] font-medium text-[var(--color-text-muted)] uppercase tracking-wide flex items-center gap-1 mb-1.5">
+                <Palette size={10} /> Color Theme
+              </span>
+              <div className="grid grid-cols-6 gap-1">
+                {([
+                  { id: "white", color: "#ffffff", label: "White" },
+                  { id: "cyan", color: "#06b6d4", label: "Cyan" },
+                  { id: "pink", color: "#ec4899", label: "Pink" },
+                  { id: "gold", color: "#eab308", label: "Gold" },
+                  { id: "purple", color: "#a855f7", label: "Purple" },
+                  { id: "rainbow", color: "linear-gradient(90deg, #red, #yellow, #green, #cyan, #blue, #magenta)", label: "Rainbow" },
+                ] as { id: VisualizerColor; color: string; label: string }[]).map((c) => (
+                  <button
+                    key={c.id}
+                    title={c.label}
+                    className={`h-6 rounded border transition-all ${
+                      renderSettings.visualizerColor === c.id
+                        ? "ring-2 ring-[var(--color-accent)] border-white scale-105"
+                        : "border-transparent opacity-80 hover:opacity-100"
+                    }`}
+                    style={{ background: c.id === "rainbow" ? "linear-gradient(135deg, #f43f5e, #eab308, #06b6d4, #a855f7)" : c.color }}
+                    onClick={() => updateRenderSettings({ visualizerColor: c.id })}
+                  />
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Beat Effect (Jedag-Jedug) */}
+      <div>
+        <label className="text-[11px] font-medium text-[var(--color-text-muted)] uppercase tracking-wide mb-2 flex items-center gap-1.5">
+          <Headphones size={12} /> Beat Effect (Jedag-Jedug)
+        </label>
+        <div className="grid grid-cols-5 gap-1.5 mt-2">
+          {([
+            { id: "off", label: "Off" },
+            { id: "soft", label: "Soft" },
+            { id: "hard", label: "Hard" },
+            { id: "extreme", label: "Extreme" },
+            { id: "custom", label: "Custom" },
+          ] as { id: BeatEffectPreset; label: string }[]).map((preset) => (
+            <button
+              key={preset.id}
+              className={`flex flex-col items-center p-2 rounded-lg border transition-all ${
+                beatEffectPreset === preset.id
+                  ? preset.id === "extreme"
+                    ? "border-[var(--color-error)] bg-[rgba(239,68,68,0.15)] text-[var(--color-error)]"
+                    : "border-[var(--color-accent)] bg-[var(--color-accent-dim)] text-[var(--color-accent-light)]"
+                  : "border-[var(--color-border)] bg-[var(--color-surface-0)] text-[var(--color-text-secondary)] hover:border-[var(--color-border-hover)]"
+              }`}
+              onClick={() => applyBeatPreset(preset.id)}
+            >
+              <span className="text-[10px] font-semibold">{preset.label}</span>
+            </button>
+          ))}
+        </div>
+
+        {/* Beat Effect Warnings */}
+        {renderSettings.beatEffect.enabled && renderSettings.fastMode && (
+          <p className="text-[10px] text-[var(--color-warning)] mt-2 leading-tight">
+            ⚠️ Beat Effect is ignored in Ultra-Fast mode (2fps not enough for visual effects).
+          </p>
+        )}
+
+        {/* Custom Settings Panel */}
+        {beatEffectPreset === "custom" && (
+          <div className="mt-3 p-3 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-0)] space-y-3">
+            {/* Effect Toggles */}
+            <div>
+              <span className="text-[10px] font-medium text-[var(--color-text-muted)] uppercase tracking-wide">Effects</span>
+              <div className="grid grid-cols-3 gap-2 mt-1.5">
+                {([
+                  { key: "zoom", label: "Zoom", icon: "🔍" },
+                  { key: "flash", label: "Flash", icon: "💡" },
+                  { key: "shake", label: "Shake", icon: "📳" },
+                ] as const).map((fx) => (
+                  <button
+                    key={fx.key}
+                    className={`flex flex-col items-center p-2 rounded-lg border transition-all ${
+                      renderSettings.beatEffect[fx.key]
+                        ? "border-[var(--color-accent)] bg-[var(--color-accent-dim)] text-[var(--color-accent-light)]"
+                        : "border-[var(--color-border)] bg-[var(--color-bg)] text-[var(--color-text-muted)] hover:border-[var(--color-border-hover)]"
+                    }`}
+                    onClick={() => {
+                      const newVal = !renderSettings.beatEffect[fx.key];
+                      updateBeatEffect({ [fx.key]: newVal, enabled: true });
+                    }}
+                  >
+                    <span className="text-sm">{fx.icon}</span>
+                    <span className="text-[9px] font-medium mt-0.5">{fx.label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Sensitivity Slider */}
+            <div>
+              <div className="flex justify-between items-center mb-1">
+                <span className="text-[10px] text-[var(--color-text-muted)]">Sensitivity</span>
+                <span className="text-[10px] text-[var(--color-text-secondary)] font-mono">{renderSettings.beatEffect.sensitivity.toFixed(1)}</span>
+              </div>
+              <input
+                type="range"
+                min="0.1"
+                max="1.0"
+                step="0.05"
+                value={renderSettings.beatEffect.sensitivity}
+                onChange={(e) => updateBeatEffect({ sensitivity: parseFloat(e.target.value), enabled: true })}
+                className="w-full accent-[var(--color-accent)] h-1.5"
+              />
+              <div className="flex justify-between text-[8px] text-[var(--color-text-muted)] mt-0.5">
+                <span>More Beats</span>
+                <span>Fewer Beats</span>
+              </div>
+            </div>
+
+            {/* Intensity Slider */}
+            <div>
+              <div className="flex justify-between items-center mb-1">
+                <span className="text-[10px] text-[var(--color-text-muted)]">Intensity</span>
+                <span className="text-[10px] text-[var(--color-text-secondary)] font-mono">{renderSettings.beatEffect.intensity.toFixed(1)}</span>
+              </div>
+              <input
+                type="range"
+                min="0.1"
+                max="1.0"
+                step="0.05"
+                value={renderSettings.beatEffect.intensity}
+                onChange={(e) => updateBeatEffect({ intensity: parseFloat(e.target.value), enabled: true })}
+                className="w-full accent-[var(--color-accent)] h-1.5"
+              />
+              <div className="flex justify-between text-[8px] text-[var(--color-text-muted)] mt-0.5">
+                <span>Subtle</span>
+                <span>Strong</span>
+              </div>
+            </div>
+
+            {/* Decay Speed Slider */}
+            <div>
+              <div className="flex justify-between items-center mb-1">
+                <span className="text-[10px] text-[var(--color-text-muted)]">Decay Speed</span>
+                <span className="text-[10px] text-[var(--color-text-secondary)] font-mono">{renderSettings.beatEffect.decay.toFixed(0)}</span>
+              </div>
+              <input
+                type="range"
+                min="5"
+                max="20"
+                step="1"
+                value={renderSettings.beatEffect.decay}
+                onChange={(e) => updateBeatEffect({ decay: parseFloat(e.target.value), enabled: true })}
+                className="w-full accent-[var(--color-accent)] h-1.5"
+              />
+              <div className="flex justify-between text-[8px] text-[var(--color-text-muted)] mt-0.5">
+                <span>Slow Fade</span>
+                <span>Quick Snap</span>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Dynamic Effects */}
@@ -425,6 +706,18 @@ export function RenderSettings() {
             <span>Visualizer</span>
             <span className="text-[var(--color-text-secondary)] capitalize">
               {renderSettings.visualizer.replace("_", " ")}
+            </span>
+          </div>
+          <div className="flex justify-between">
+            <span>Beat Effect</span>
+            <span className="text-[var(--color-text-secondary)] capitalize">
+              {renderSettings.beatEffect.enabled
+                ? `${beatEffectPreset !== "custom" ? beatEffectPreset : "Custom"} (${[
+                    renderSettings.beatEffect.zoom && "Z",
+                    renderSettings.beatEffect.flash && "F",
+                    renderSettings.beatEffect.shake && "S",
+                  ].filter(Boolean).join("+")})`
+                : "Off"}
             </span>
           </div>
         </div>
