@@ -14,6 +14,8 @@ import {
   Headphones,
   Sliders,
   Palette,
+  Image as ImageIcon,
+  X,
 } from "lucide-react";
 import { useProjectStore } from "../../store/useProjectStore";
 import { checkGpuAvailable, startRender } from "../../lib/tauri";
@@ -32,6 +34,8 @@ export function RenderSettings() {
     beatEffectPreset,
     applyBeatPreset,
     updateBeatEffect,
+    centerLogo,
+    setCenterLogo,
   } = useProjectStore();
 
   const [gpuInfo, setGpuInfo] = useState<GpuInfo | null>(null);
@@ -114,7 +118,9 @@ export function RenderSettings() {
           output_folder: renderSettings.outputFolder,
           output_filename: filename,
           background_image: backgroundImage,
+          center_logo: centerLogo,
           overlay_video: overlayVideos.length > 0 ? overlayVideos : null,
+          overlay_effect: renderSettings.overlayEffect,
           eq_bands: eqBands,
           fast_mode: renderSettings.fastMode && renderSettings.visualizer === "none",
           fps: renderSettings.fps,
@@ -445,6 +451,57 @@ export function RenderSettings() {
                 ))}
               </div>
             </div>
+
+            {/* Center Logo Picker (For Circular & Glowing Orb visualizers) */}
+            {(renderSettings.visualizer === "circular" || renderSettings.visualizer === "glowing_orb") && (
+              <div className="pt-1 border-t border-[var(--color-border)]/50">
+                <span className="text-[10px] font-medium text-[var(--color-text-muted)] uppercase tracking-wide flex items-center gap-1 mb-1.5">
+                  <ImageIcon size={10} /> Center Spectrum Logo
+                </span>
+                {centerLogo ? (
+                  <div className="flex items-center gap-2 p-2 rounded border border-[var(--color-border)] bg-[var(--color-bg)]">
+                    <div className="w-8 h-8 rounded-full overflow-hidden border border-[var(--color-accent)] bg-black flex-shrink-0">
+                      <img
+                        src={`http://asset.localhost/${centerLogo.replace(/\\/g, "/")}`}
+                        alt="Logo"
+                        className="w-full h-full object-cover"
+                      />
+                    </div>
+                    <span className="text-[10px] text-[var(--color-text-secondary)] truncate flex-1 font-medium">
+                      {centerLogo.split(/[/\\]/).pop()}
+                    </span>
+                    <button
+                      className="p-1 rounded text-[var(--color-text-muted)] hover:text-[var(--color-error)] transition-colors"
+                      onClick={() => setCenterLogo(null)}
+                      title="Remove center logo"
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    className="w-full flex items-center justify-center gap-1.5 py-2 rounded border border-dashed border-[var(--color-border)] hover:border-[var(--color-accent)] text-[10px] text-[var(--color-text-secondary)] font-medium bg-[var(--color-bg)] transition-colors cursor-pointer"
+                    onClick={async () => {
+                      try {
+                        const selected = await open({
+                          multiple: false,
+                          title: "Select Center Logo Image",
+                          filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp", "svg"] }],
+                        });
+                        if (selected && typeof selected === "string") {
+                          setCenterLogo(selected);
+                        }
+                      } catch (err) {
+                        console.error("Pick logo error:", err);
+                      }
+                    }}
+                  >
+                    <ImageIcon size={12} className="text-[var(--color-accent)]" />
+                    <span>Upload Center Logo (PNG/JPG)</span>
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         )}
       </div>

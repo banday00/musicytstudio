@@ -47,6 +47,8 @@ interface ProjectStore {
   // ==========================================
   backgroundImage: string | null;
   setBackgroundImage: (path: string | null) => void;
+  centerLogo: string | null;
+  setCenterLogo: (path: string | null) => void;
   overlayVideos: string[];
   addOverlayVideos: (paths: string[]) => void;
   removeOverlayVideo: (path: string) => void;
@@ -82,6 +84,7 @@ interface ProjectStore {
     renderSettings: Partial<RenderSettings>;
     eqBands: Record<string, number>;
     backgroundImage: string | null;
+    centerLogo?: string | null;
     overlayVideos?: string[];
     overlayVideo?: string | null; // backward compat
   }) => void;
@@ -99,7 +102,9 @@ const DEFAULT_RENDER_SETTINGS: RenderSettings = {
   outputFolder: "",
   outputFilename: "output.mp4",
   backgroundImage: null,
+  centerLogo: null,
   overlayVideos: [],
+  overlayEffect: "none",
   eqBands: { ...DEFAULT_EQ },
   fastMode: false,
   kenBurns: false,
@@ -179,7 +184,17 @@ export const useProjectStore = create<ProjectStore>((set) => ({
   applyBeatPreset: (preset) =>
     set((state) => {
       if (preset === "custom") {
-        return { beatEffectPreset: "custom" };
+        return {
+          beatEffectPreset: "custom",
+          renderSettings: {
+            ...state.renderSettings,
+            beatEffect: {
+              ...state.renderSettings.beatEffect,
+              enabled: true,
+            },
+          },
+          isDirty: true,
+        };
       }
       const presetSettings = BEAT_EFFECT_PRESETS[preset];
       return {
@@ -195,7 +210,11 @@ export const useProjectStore = create<ProjectStore>((set) => ({
     set((state) => ({
       renderSettings: {
         ...state.renderSettings,
-        beatEffect: { ...state.renderSettings.beatEffect, ...settings },
+        beatEffect: {
+          ...state.renderSettings.beatEffect,
+          ...settings,
+          enabled: true,
+        },
       },
       beatEffectPreset: "custom" as BeatEffectPreset,
       isDirty: true,
@@ -205,7 +224,17 @@ export const useProjectStore = create<ProjectStore>((set) => ({
   // Assets
   // ==========================================
   backgroundImage: null,
-  setBackgroundImage: (path) => set({ backgroundImage: path, isDirty: true }),
+  setBackgroundImage: (path) => set((state) => ({
+    backgroundImage: path,
+    renderSettings: { ...state.renderSettings, backgroundImage: path },
+    isDirty: true,
+  })),
+  centerLogo: null,
+  setCenterLogo: (path) => set((state) => ({
+    centerLogo: path,
+    renderSettings: { ...state.renderSettings, centerLogo: path },
+    isDirty: true,
+  })),
   overlayVideos: [],
   addOverlayVideos: (paths) =>
     set((state) => ({
@@ -281,6 +310,7 @@ export const useProjectStore = create<ProjectStore>((set) => ({
       renderSettings: mergedSettings,
       eqBands: { ...DEFAULT_EQ, ...data.eqBands },
       backgroundImage: data.backgroundImage,
+      centerLogo: data.centerLogo || null,
       overlayVideos: videos,
       beatEffectPreset: mergedSettings.beatEffect.enabled ? "custom" : "off",
       isDirty: false,
@@ -294,6 +324,7 @@ export const useProjectStore = create<ProjectStore>((set) => ({
       renderSettings: { ...DEFAULT_RENDER_SETTINGS },
       eqBands: { ...DEFAULT_EQ },
       backgroundImage: null,
+      centerLogo: null,
       overlayVideos: [],
       renderJobs: [],
       beatEffectPreset: "off" as BeatEffectPreset,

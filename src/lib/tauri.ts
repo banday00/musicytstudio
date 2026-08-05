@@ -65,7 +65,9 @@ export interface StartRenderParams {
     output_folder: string;
     output_filename: string;
     background_image: string | null;
+    center_logo: string | null;
     overlay_video: string[] | null;
+    overlay_effect: string;
     eq_bands: Record<string, number>;
     fast_mode: boolean;
     fps: number;

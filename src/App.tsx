@@ -1,7 +1,6 @@
 import { useEffect, useState, useCallback } from "react";
 import {
   Music2,
-  FolderPlus,
   Save,
   FilePlus,
   Trash2,
@@ -68,7 +67,9 @@ function App() {
           outputFolder: store.renderSettings.outputFolder,
           outputFilename: store.renderSettings.outputFilename,
           backgroundImage: store.backgroundImage,
+          centerLogo: store.centerLogo,
           overlayVideos: store.overlayVideos,
+          overlayEffect: store.renderSettings.overlayEffect,
           fastMode: store.renderSettings.fastMode,
           fps: store.renderSettings.fps,
           kenBurns: store.renderSettings.kenBurns,
@@ -105,6 +106,7 @@ function App() {
         renderSettings: data.renderSettings || {},
         eqBands: data.eqBands || {},
         backgroundImage: data.backgroundImage || null,
+        centerLogo: data.centerLogo || null,
         overlayVideos: data.overlayVideos || [],
         overlayVideo: (data as any).overlayVideo || null, // backward compat
       });
@@ -174,55 +176,55 @@ function App() {
           )}
         </div>
 
-        {/* Project list */}
-        <div className="flex-1 overflow-y-auto">
-          <div className="px-4 py-2">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--color-text-muted)]">
-              Recent Projects
+        {/* Project list (compact) */}
+        <div className="max-h-[160px] overflow-y-auto border-b border-[var(--color-border)] flex-shrink-0">
+          <div className="px-4 py-1.5 flex items-center justify-between">
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--color-text-muted)]">
+              Recent Projects ({projects.length})
             </span>
           </div>
           {projects.length === 0 ? (
-            <div className="empty-state py-8">
-              <FolderPlus size={32} />
-              <p className="text-xs">No saved projects yet</p>
+            <div className="px-4 py-2 text-center text-xs text-[var(--color-text-muted)]">
+              No saved projects
             </div>
           ) : (
             projects.map((project) => (
               <div
                 key={project.name}
-                className={`project-item group ${
+                className={`project-item group py-1.5 ${
                   project.name === store.projectName ? "active" : ""
                 }`}
                 onClick={() => handleLoadProject(project.name)}
               >
-                <Music2 size={14} className="text-[var(--color-accent)] flex-shrink-0" />
+                <Music2 size={13} className="text-[var(--color-accent)] flex-shrink-0" />
                 <div className="flex-1 min-w-0">
-                  <div className="text-sm font-medium truncate">{project.name}</div>
-                  <div className="text-[10px] text-[var(--color-text-muted)]">
-                    {new Date(project.updatedAt).toLocaleDateString()}
-                  </div>
+                  <div className="text-xs font-medium truncate">{project.name}</div>
                 </div>
                 <button
-                  className="btn btn-icon btn-ghost btn-sm opacity-0 group-hover:opacity-100"
+                  className="btn btn-icon btn-ghost btn-sm opacity-0 group-hover:opacity-100 p-1 h-6 w-6"
                   onClick={(e) => {
                     e.stopPropagation();
                     handleDeleteProject(project.name);
                   }}
                   title="Delete"
                 >
-                  <Trash2 size={12} />
+                  <Trash2 size={11} />
                 </button>
               </div>
             ))
           )}
         </div>
+
+        {/* Playlist Section (moved to sidebar) */}
+        <div className="flex-1 overflow-hidden flex flex-col min-h-0">
+          <PlaylistBuilder />
+        </div>
       </aside>
 
       {/* ====== MAIN PANEL ====== */}
-      <main className="main-panel flex flex-col overflow-hidden">
-        <PreviewPlayer />
-        <div className="flex-1 overflow-y-auto min-h-0">
-          <PlaylistBuilder />
+      <main className="main-panel flex flex-col overflow-hidden bg-[var(--color-surface-0)] justify-center p-4">
+        <div className="w-full max-w-[1280px] mx-auto my-auto shadow-2xl rounded-xl overflow-hidden border border-[var(--color-border)]">
+          <PreviewPlayer />
         </div>
       </main>
 

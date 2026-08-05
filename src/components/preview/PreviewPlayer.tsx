@@ -19,6 +19,7 @@ export function PreviewPlayer() {
   const {
     tracks,
     backgroundImage,
+    centerLogo,
     overlayVideos,
     renderSettings,
     eqBands,
@@ -43,10 +44,13 @@ export function PreviewPlayer() {
 
   // Loaded media refs for canvas drawing
   const bgImageRef = useRef<HTMLImageElement | null>(null);
+  const logoImageRef = useRef<HTMLImageElement | null>(null);
   const animFrameIdRef = useRef<number | null>(null);
 
-  // Beat effect simulation state for canvas
+  // Beat effect simulation state & onset detection refs for canvas
   const beatPulseRef = useRef<number>(0);
+  const prevBassEnergyRef = useRef<number>(0);
+  const lastBeatTimeRef = useRef<number>(0);
 
   const currentTrack = tracks[currentTrackIndex] || null;
 
@@ -75,6 +79,22 @@ export function PreviewPlayer() {
       bgImageRef.current = null;
     }
   }, [backgroundImage]);
+
+  // Load center logo image
+  useEffect(() => {
+    if (centerLogo) {
+      const img = new Image();
+      img.src = convertFileSrc(centerLogo);
+      img.onload = () => {
+        logoImageRef.current = img;
+      };
+      img.onerror = () => {
+        logoImageRef.current = null;
+      };
+    } else {
+      logoImageRef.current = null;
+    }
+  }, [centerLogo]);
 
   // Handle track src change
   useEffect(() => {
@@ -165,14 +185,14 @@ export function PreviewPlayer() {
   }, [eqBands]);
 
   // Playback Control Handlers
-  const handlePlayPause = () => {
+  const handlePlayPause = async () => {
     if (!audioRef.current || tracks.length === 0) return;
 
     if (!audioCtxRef.current) {
       initWebAudio();
     }
-    if (audioCtxRef.current?.state === "suspended") {
-      audioCtxRef.current.resume();
+    if (audioCtxRef.current && audioCtxRef.current.state === "suspended") {
+      await audioCtxRef.current.resume().catch(() => {});
     }
 
     if (isPlaying) {
@@ -180,6 +200,7 @@ export function PreviewPlayer() {
       if (videoOverlayRef.current) videoOverlayRef.current.pause();
       setIsPlaying(false);
     } else {
+      audioRef.current.volume = isMuted ? 0 : volume;
       audioRef.current
         .play()
         .then(() => {
@@ -266,54 +287,72 @@ export function PreviewPlayer() {
       ctx.fillStyle = "#090d16";
       ctx.fillRect(0, 0, width, height);
 
-      // 2. Audio Beat Detection for Jedag-Jedug simulation
+      // 2. Adaptive Bass Onset Detection for Jedag-Jedug simulation
       const beatConfig = renderSettings.beatEffect;
 
-      if (analyserRef.current && isPlaying) {
+      if (beatConfig.enabled && analyserRef.current && isPlaying) {
         const freqData = new Uint8Array(analyserRef.current.frequencyBinCount);
         analyserRef.current.getByteFrequencyData(freqData);
 
-        // Low frequency / bass energy (first 10 bins)
+        // Low frequency / sub-bass energy (first 8 bins)
         let bassSum = 0;
-        for (let i = 0; i < 10; i++) {
+        for (let i = 0; i < 8; i++) {
           bassSum += freqData[i];
         }
-        const bassAvg = bassSum / 10 / 255; // 0 to 1
+        const currentBass = bassSum / 8 / 255; // 0 to 1
+        const delta = currentBass - prevBassEnergyRef.current;
+        prevBassEnergyRef.current = currentBass;
 
-        const threshold = beatConfig.sensitivity * 0.8;
-        if (bassAvg > threshold) {
-          beatPulseRef.current = 1.0;
+        // Dynamic onset threshold (inverted sensitivity: 0.1 sensitivity = very sensitive, 1.0 = loud drops only)
+        const onsetThreshold = 0.04 + beatConfig.sensitivity * 0.12;
+        const nowMs = performance.now();
+
+        // Enforce 130ms minimum gap between beat hits to prevent rapid chaotic jitter
+        if (delta > onsetThreshold && currentBass > 0.25 && nowMs - lastBeatTimeRef.current > 130) {
+          lastBeatTimeRef.current = nowMs;
+          beatPulseRef.current = Math.min(1.0, beatPulseRef.current + 0.85);
         }
       }
 
-      // Decay beat pulse
-      beatPulseRef.current = Math.max(0, beatPulseRef.current - 0.05 * (beatConfig.decay / 10));
+      // Exponential Decay Spring Physics (elastic bounce)
+      const decayRate = 0.94 - (beatConfig.decay / 20) * 0.12; // 0.82 to 0.94
+      beatPulseRef.current *= decayRate;
+      if (beatPulseRef.current < 0.005) beatPulseRef.current = 0;
 
-      const pulse = beatPulseRef.current * beatConfig.intensity;
+      const p = beatPulseRef.current;
+      const effectiveIntensity = beatConfig.enabled ? beatConfig.intensity : 0;
 
       ctx.save();
 
-      // 3. Shake Offset
+      // 3. Shake & Rotational Camera Tilt
       let offsetX = 0;
       let offsetY = 0;
-      if (beatConfig.enabled && beatConfig.shake && pulse > 0.05) {
-        const shakePx = pulse * 12;
-        offsetX = Math.sin(timeSec * 45) * shakePx;
-        offsetY = Math.cos(timeSec * 38) * shakePx * 0.7;
+      let rotationAngle = 0;
+
+      if (beatConfig.enabled && beatConfig.shake && p > 0.02) {
+        const shakePx = p * effectiveIntensity * 16;
+        offsetX = Math.sin(timeSec * 38) * shakePx;
+        offsetY = Math.cos(timeSec * 32) * shakePx * 0.7;
+        rotationAngle = Math.sin(timeSec * 28) * (p * effectiveIntensity * 0.03); // ~1.7 deg tilt
       }
 
       ctx.translate(width / 2 + offsetX, height / 2 + offsetY);
+      if (rotationAngle !== 0) {
+        ctx.rotate(rotationAngle);
+      }
 
-      // 4. Zoom Calculation (Ken Burns + Beat Zoom)
+      // 4. Zoom Calculation (Ken Burns + Elastic Beat Zoom Bounce)
       let scaleFactor = 1.0;
 
       if (renderSettings.kenBurns) {
         const kbProgress = (timeSec % 30) / 30; // 30s zoom cycle
-        scaleFactor += kbProgress * 0.15;
+        scaleFactor += kbProgress * 0.12;
       }
 
-      if (beatConfig.enabled && beatConfig.zoom) {
-        scaleFactor += pulse * 0.15;
+      if (beatConfig.enabled && beatConfig.zoom && p > 0.01) {
+        // Elastic spring curve: sharp punch on beat hit, smooth springback
+        const springBounce = Math.sin(Math.min(1, p * 1.2) * Math.PI * 0.5);
+        scaleFactor += springBounce * effectiveIntensity * 0.24;
       }
 
       ctx.scale(scaleFactor, scaleFactor);
@@ -342,21 +381,97 @@ export function PreviewPlayer() {
 
       ctx.restore();
 
-      // 6. Render Overlay Video
-      if (overlayVideos.length > 0 && videoOverlayRef.current && !videoOverlayRef.current.paused) {
+      // 6. Flash Effect (Vignette Brightness Pulse)
+      if (beatConfig.enabled && beatConfig.flash && p > 0.02) {
         ctx.save();
-        ctx.globalAlpha = 0.5; // subtle blend
-        ctx.drawImage(videoOverlayRef.current, 0, 0, width, height);
-        ctx.restore();
-      }
+        const flashAlpha = p * effectiveIntensity * 0.38;
+        const flashGrad = ctx.createRadialGradient(width / 2, height / 2, 40, width / 2, height / 2, width * 0.7);
+        flashGrad.addColorStop(0, `rgba(255, 255, 255, ${flashAlpha})`);
+        flashGrad.addColorStop(0.6, `rgba(255, 255, 255, ${flashAlpha * 0.4})`);
+        flashGrad.addColorStop(1, "rgba(255, 255, 255, 0)");
 
-      // 7. Flash Effect (Brightness Pulse)
-      if (beatConfig.enabled && beatConfig.flash && pulse > 0.05) {
-        ctx.save();
-        ctx.fillStyle = `rgba(255, 255, 255, ${pulse * 0.35})`;
+        ctx.fillStyle = flashGrad;
         ctx.fillRect(0, 0, width, height);
         ctx.restore();
       }
+
+      // 6.5 Render Particle Overlay Effects (Dust, Snow, Rain, Light Leaks, Sparkles)
+      const fx = renderSettings.overlayEffect;
+      if (fx && fx !== "none") {
+        ctx.save();
+
+        if (fx === "dust") {
+          // Floating Dust Particles (Bokeh)
+          for (let i = 0; i < 60; i++) {
+            const px = ((Math.sin(i * 12.3 + timeSec * 0.2) * 0.5 + 0.5) * width);
+            const py = ((Math.cos(i * 34.1 + timeSec * 0.15) * 0.5 + 0.5) * height);
+            const pr = (1.5 + Math.sin(i + timeSec * 2) * 1.0) * (1 + p * 0.3);
+            const alpha = (0.2 + Math.sin(i * 3 + timeSec * 1.5) * 0.15) * (1 + p * 0.4);
+            ctx.fillStyle = `rgba(255, 255, 230, ${alpha})`;
+            ctx.beginPath();
+            ctx.arc(px, py, pr, 0, 2 * Math.PI);
+            ctx.fill();
+          }
+        } else if (fx === "snow") {
+          // Falling Snowflakes
+          for (let i = 0; i < 80; i++) {
+            const speed = 40 + (i % 20) * 3;
+            const px = ((i * 17 + Math.sin(timeSec + i) * 25) % width);
+            const py = ((timeSec * speed + i * 31) % height);
+            const pr = 1.2 + (i % 4) * 0.8;
+            const alpha = 0.3 + (i % 3) * 0.2;
+
+            ctx.fillStyle = `rgba(255, 255, 255, ${alpha})`;
+            ctx.beginPath();
+            ctx.arc(px, py, pr, 0, 2 * Math.PI);
+            ctx.fill();
+          }
+        } else if (fx === "rain") {
+          // Diagonal Fast Rain Streaks
+          ctx.strokeStyle = "rgba(200, 225, 255, 0.4)";
+          ctx.lineWidth = 1.2;
+          for (let i = 0; i < 90; i++) {
+            const speed = 350 + (i % 10) * 30;
+            const px = ((i * 23 + timeSec * 80) % (width + 200)) - 100;
+            const py = ((timeSec * speed + i * 47) % (height + 100)) - 50;
+
+            ctx.beginPath();
+            ctx.moveTo(px, py);
+            ctx.lineTo(px - 8, py + 22);
+            ctx.stroke();
+          }
+        } else if (fx === "light_leak") {
+          // Cinematic Warm Light Leaks
+          const leakPulse = (Math.sin(timeSec * 0.8) * 0.5 + 0.5) * 0.35 + 0.15;
+          const grad = ctx.createRadialGradient(width * 0.1, height * 0.1, 10, width * 0.2, height * 0.2, width * 0.6);
+          grad.addColorStop(0, `rgba(251, 191, 36, ${leakPulse})`);
+          grad.addColorStop(0.5, `rgba(236, 72, 153, ${leakPulse * 0.5})`);
+          grad.addColorStop(1, "rgba(0, 0, 0, 0)");
+
+          ctx.fillStyle = grad;
+          ctx.fillRect(0, 0, width, height);
+        } else if (fx === "sparkles") {
+          // Twinkling Star Sparkles
+          for (let i = 0; i < 50; i++) {
+            const px = ((i * 41 + 50) % width);
+            const py = ((i * 67 + 30) % height);
+            const alpha = Math.max(0, Math.sin(timeSec * 3 + i * 2));
+            const size = (3 + Math.sin(timeSec * 4 + i) * 2);
+
+            if (alpha > 0.1) {
+              ctx.strokeStyle = `rgba(255, 255, 255, ${alpha * 0.8})`;
+              ctx.lineWidth = 1;
+              ctx.beginPath();
+              ctx.moveTo(px - size, py); ctx.lineTo(px + size, py);
+              ctx.moveTo(px, py - size); ctx.lineTo(px, py + size);
+              ctx.stroke();
+            }
+          }
+        }
+
+        ctx.restore();
+      }
+
 
       // 8. Render Visualizer (Waveform, EQ Bars, Circular Spectrum, Glowing Orb)
       if (renderSettings.visualizer !== "none" && analyserRef.current) {
@@ -479,6 +594,27 @@ export function PreviewPlayer() {
             ctx.strokeStyle = getColorStyle(rainbowGrad as any);
             ctx.stroke();
           }
+
+          // Center Logo Drawing inside Circular Spectrum
+          if (logoImageRef.current) {
+            const logoRadius = (baseRadius - 4) * (1 + p * effectiveIntensity * 0.15);
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(0, 0, Math.max(1, logoRadius), 0, 2 * Math.PI);
+            ctx.clip();
+
+            const img = logoImageRef.current;
+            const size = logoRadius * 2;
+            ctx.drawImage(img, -logoRadius, -logoRadius, size, size);
+            ctx.restore();
+
+            // Circular border ring around logo
+            ctx.beginPath();
+            ctx.arc(0, 0, Math.max(1, logoRadius), 0, 2 * Math.PI);
+            ctx.lineWidth = 2.5 * scale;
+            ctx.strokeStyle = getColorStyle(rainbowGrad as any);
+            ctx.stroke();
+          }
         } else if (viz === "glowing_orb") {
           // Glowing Beat Orb (Pulsating Bass Sphere)
           const freqData = new Uint8Array(analyserRef.current.frequencyBinCount);
@@ -506,6 +642,27 @@ export function PreviewPlayer() {
           ctx.beginPath();
           ctx.arc(0, 0, orbRadius, 0, 2 * Math.PI);
           ctx.fill();
+
+          // Center Logo Drawing inside Glowing Orb
+          if (logoImageRef.current) {
+            const logoRadius = (orbRadius * 0.55) * (1 + p * effectiveIntensity * 0.15);
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(0, 0, Math.max(1, logoRadius), 0, 2 * Math.PI);
+            ctx.clip();
+
+            const img = logoImageRef.current;
+            const size = logoRadius * 2;
+            ctx.drawImage(img, -logoRadius, -logoRadius, size, size);
+            ctx.restore();
+
+            // Circular border ring around logo
+            ctx.beginPath();
+            ctx.arc(0, 0, Math.max(1, logoRadius), 0, 2 * Math.PI);
+            ctx.lineWidth = 2 * scale;
+            ctx.strokeStyle = "#ffffff";
+            ctx.stroke();
+          }
         }
 
         ctx.restore();
@@ -546,6 +703,7 @@ export function PreviewPlayer() {
       {/* Hidden Audio & Video Overlay elements for Web Audio / Canvas */}
       <audio
         ref={audioRef}
+        crossOrigin="anonymous"
         onTimeUpdate={() => {
           if (audioRef.current) {
             setCurrentTime(audioRef.current.currentTime);

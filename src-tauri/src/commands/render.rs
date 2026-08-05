@@ -24,6 +24,7 @@ pub struct RenderSettings {
     pub output_filename: String,
     pub background_image: Option<String>,
     pub overlay_video: Option<Vec<String>>,  // multiple footage videos
+    pub overlay_effect: Option<String>,      // "none" | "dust" | "snow" | "rain" | "light_leak" | "sparkles"
     pub center_logo: Option<String>,
     pub eq_bands: HashMap<String, f64>,
     pub fast_mode: bool,
@@ -179,7 +180,7 @@ fn analyze_audio_beats(concat_file: &std::path::Path, job_id: &str) -> Result<Ve
     Ok(results)
 }
 
-/// Detect beats from RMS data using threshold-based peak detection.
+/// Detect beats from RMS data using adaptive moving-average onset detection.
 /// Returns Vec<f64> of beat timestamps in seconds.
 fn detect_beats(rms_data: &[(f64, f64)], sensitivity: f64) -> Vec<f64> {
     if rms_data.is_empty() {
@@ -198,46 +199,40 @@ fn detect_beats(rms_data: &[(f64, f64)], sensitivity: f64) -> Vec<f64> {
         return Vec::new();
     }
 
-    // Threshold: inverted sensitivity (lower sensitivity value = more beats detected)
-    let threshold = sensitivity * max_amp;
-
-    // Find peaks above threshold
+    let min_gap = 0.13; // minimum 130ms between beats to avoid double-triggers
     let mut beats: Vec<f64> = Vec::new();
-    let min_gap = 0.1; // minimum 100ms between beats to avoid double-triggers
 
-    let mut i = 0;
-    while i < amplitudes.len() {
+    // Moving window size for adaptive local average (approx 1 second)
+    let window_size = 40;
+
+    for i in 0..amplitudes.len() {
         let (time, amp) = amplitudes[i];
-        if amp >= threshold {
-            // Find the peak in this beat region
-            let mut peak_time = time;
-            let mut peak_amp = amp;
-            let mut j = i + 1;
-            while j < amplitudes.len() {
-                let (t2, a2) = amplitudes[j];
-                if t2 - time > min_gap {
-                    break;
+
+        // Compute local moving average around index i
+        let start_win = i.saturating_sub(window_size);
+        let end_win = (i + window_size).min(amplitudes.len());
+        let win_sum: f64 = amplitudes[start_win..end_win].iter().map(|(_, a)| *a).sum();
+        let local_avg = win_sum / ((end_win - start_win) as f64);
+
+        // Adaptive threshold: multiplier depends on sensitivity slider (0.1 to 1.0)
+        let adaptive_thresh = local_avg * (0.9 + sensitivity * 0.6);
+        let absolute_min = max_amp * 0.15; // ignore quiet background noise
+
+        if amp > adaptive_thresh && amp > absolute_min {
+            // Check if this is an onset peak compared to previous frame
+            let prev_amp = if i > 0 { amplitudes[i - 1].1 } else { 0.0 };
+            if amp >= prev_amp {
+                // Check minimum gap
+                let can_add = beats.last().map_or(true, |last_t| time - last_t >= min_gap);
+                if can_add {
+                    beats.push(time);
                 }
-                if a2 > peak_amp {
-                    peak_amp = a2;
-                    peak_time = t2;
-                }
-                j += 1;
             }
-            beats.push(peak_time);
-            // Skip ahead past the gap
-            i = j;
-            while i < amplitudes.len() && amplitudes[i].0 - peak_time < min_gap {
-                i += 1;
-            }
-        } else {
-            i += 1;
         }
     }
 
-    // Limit to 800 strongest beats to keep expression length manageable
-    if beats.len() > 800 {
-        // Re-sort by amplitude strength and take top 800
+    // Limit to 700 strongest beats
+    if beats.len() > 700 {
         let mut beat_with_amp: Vec<(f64, f64)> = beats.iter().map(|t| {
             let closest = amplitudes.iter()
                 .min_by(|a, b| (a.0 - t).abs().partial_cmp(&(b.0 - t).abs()).unwrap())
@@ -246,7 +241,7 @@ fn detect_beats(rms_data: &[(f64, f64)], sensitivity: f64) -> Vec<f64> {
             (*t, closest)
         }).collect();
         beat_with_amp.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-        beat_with_amp.truncate(800);
+        beat_with_amp.truncate(700);
         beat_with_amp.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
         beats = beat_with_amp.iter().map(|(t, _)| *t).collect();
     }
@@ -254,8 +249,7 @@ fn detect_beats(rms_data: &[(f64, f64)], sensitivity: f64) -> Vec<f64> {
     beats
 }
 
-/// Build zoompan zoom expression for beat-sync zoom pulse.
-/// Each beat creates a smooth triangle pulse: intensity * max(0, 1 - decay * |in_time - beat_time|)
+/// Build zoompan zoom expression for beat-sync zoom pulse with exponential spring decay.
 fn build_beat_zoom_expr(beats: &[f64], intensity: f64, decay: f64, ken_burns: bool) -> String {
     if beats.is_empty() {
         if ken_burns {
@@ -264,39 +258,36 @@ fn build_beat_zoom_expr(beats: &[f64], intensity: f64, decay: f64, ken_burns: bo
         return "1".to_string();
     }
 
-    let zoom_amount = intensity * 0.18; // max zoom factor (0.18 at intensity=1.0)
-    
-    // Build sum of pulse terms
-    // Each term: max(0, 1 - decay * abs(in_time - T))
+    let zoom_amount = intensity * 0.22; // max zoom factor
+    let decay_factor = decay * 1.5; // exponential decay rate
+
+    // Build sum of pulse terms: if(gt(in_time, T), exp(-decay*(in_time-T)), 0)
     let mut terms: Vec<String> = Vec::with_capacity(beats.len());
     for beat_t in beats {
-        terms.push(format!("max(0,1-{}*abs(in_time-{:.3}))", decay, beat_t));
+        terms.push(format!("if(gt(in_time,{:.3}),exp(-{}*(in_time-{:.3})),0)", beat_t, decay_factor, beat_t));
     }
 
-    // Group terms in chunks to avoid excessively long single expressions
-    // FFmpeg can handle long expressions, but let's keep it readable
     let beat_sum = terms.join("+");
 
     if ken_burns {
-        // Combine Ken Burns slow zoom with beat pulses
         format!("min(pzoom+0.00015,1.2)+{}*({})", zoom_amount, beat_sum)
     } else {
         format!("1+{}*({})", zoom_amount, beat_sum)
     }
 }
 
-/// Build eq brightness expression for beat-sync flash effect.
+/// Build eq brightness expression for beat-sync flash effect with exponential decay.
 fn build_beat_flash_expr(beats: &[f64], intensity: f64, decay: f64) -> String {
     if beats.is_empty() {
         return "0".to_string();
     }
 
-    let flash_amount = intensity * 0.3; // max brightness boost (0.3 at intensity=1.0)
-    let flash_decay = decay * 1.2; // flash fades slightly faster than zoom
+    let flash_amount = intensity * 0.35;
+    let flash_decay = decay * 1.8;
 
     let mut terms: Vec<String> = Vec::with_capacity(beats.len());
     for beat_t in beats {
-        terms.push(format!("max(0,1-{}*abs(t-{:.3}))", flash_decay, beat_t));
+        terms.push(format!("if(gt(t,{:.3}),exp(-{}*(t-{:.3})),0)", beat_t, flash_decay, beat_t));
     }
 
     format!("{}*({})", flash_amount, terms.join("+"))
@@ -553,6 +544,20 @@ pub async fn start_render(
         pb_idx = args.iter().filter(|x| *x == "-i").count() - 1;
     }
 
+    // Add center logo input image if available
+    let has_center_logo = settings.center_logo.as_ref().map_or(false, |p| std::path::Path::new(p).exists())
+        && (settings.visualizer == "circular" || settings.visualizer == "glowing_orb");
+    let mut logo_idx = 0;
+    if has_center_logo {
+        if let Some(ref logo_path) = settings.center_logo {
+            args.extend_from_slice(&[
+                "-loop".to_string(), "1".to_string(),
+                "-i".to_string(), logo_path.clone(),
+            ]);
+            logo_idx = args.iter().filter(|x| *x == "-i").count() - 1;
+        }
+    }
+
     // Build filter complex
     let has_viz = settings.visualizer != "none" && !settings.fast_mode; // visualizer disabled in fast mode
 
@@ -628,6 +633,23 @@ pub async fn start_render(
             y=custom_y_pct
         ));
         current_bg = "[bg_with_viz]";
+
+        if has_center_logo {
+            let logo_size = (viz_w as f64 * 0.70).round() as u32;
+            let half = logo_size / 2;
+            video_filter.push_str(&format!(
+                ";[{}:v]scale={w}:{w},geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if(gt((X-{half})^2+(Y-{half})^2,({half})^2),0,255)'[circle_logo]",
+                logo_idx, w=logo_size, half=half
+            ));
+            video_filter.push_str(&format!(
+                ";{current_bg}[circle_logo]overlay=x='(W-{w})*{x}/100':y='(H-{w})*{y}/100':shortest=1[bg_with_logo]",
+                current_bg=current_bg,
+                w=logo_size,
+                x=custom_x_pct,
+                y=custom_y_pct
+            ));
+            current_bg = "[bg_with_logo]";
+        }
     }
 
     // Beat Effect: Flash (brightness pulse)
@@ -650,6 +672,22 @@ pub async fn start_render(
         video_filter.push_str(&format!(";{}scale={}:{}[bg_shake_scaled];", current_bg, scale_w, scale_h));
         video_filter.push_str(&format!("[bg_shake_scaled]crop={}:{}:{}:{}[bg_with_shake]", shake_w, shake_h, x_expr, y_expr));
         current_bg = "[bg_with_shake]";
+    }
+
+    // Particle Atmosphere Overlay Effects (Dust, Light Leaks, Noise)
+    if let Some(ref fx) = settings.overlay_effect {
+        if fx != "none" {
+            let fx_filter = match fx.as_str() {
+                "dust" | "sparkles" => "noise=alls=12:allf=t+u",
+                "light_leak" => "eq=gamma_r=1.2:gamma_g=1.1:brightness=0.04:eval=frame",
+                "rain" | "snow" => "noise=alls=20:allf=t+u",
+                _ => "",
+            };
+            if !fx_filter.is_empty() {
+                video_filter.push_str(&format!(";{current_bg}{}[bg_with_fx]", fx_filter));
+                current_bg = "[bg_with_fx]";
+            }
+        }
     }
 
     if settings.progress_bar {

@@ -19,6 +19,7 @@ export interface FootageItem {
 export type VisualizerShape = "none" | "waveform" | "eq_bars" | "circular" | "glowing_orb";
 export type VisualizerPosition = "bottom" | "center" | "top" | "custom";
 export type VisualizerColor = "white" | "cyan" | "pink" | "gold" | "purple" | "rainbow";
+export type OverlayEffectType = "none" | "dust" | "snow" | "rain" | "light_leak" | "sparkles";
 
 export interface RenderSettings {
   resolution: "720p" | "1080p" | "4k";
@@ -26,7 +27,9 @@ export interface RenderSettings {
   outputFolder: string;
   outputFilename: string;
   backgroundImage: string | null;
+  centerLogo: string | null;
   overlayVideos: string[];   // multiple footage videos
+  overlayEffect: OverlayEffectType;
   eqBands: Record<string, number>;
   kenBurns: boolean;
   progressBar: boolean;
@@ -141,9 +144,10 @@ export interface ProjectInfo {
 
 export interface ProjectData {
   tracks: TrackItem[];
-  renderSettings: Omit<RenderSettings, "eqBands">;
+  renderSettings: Partial<RenderSettings>;
   eqBands: Record<string, number>;
   backgroundImage: string | null;
+  centerLogo?: string | null;
   overlayVideos: string[];
 }
 

@@ -1,10 +1,11 @@
 import { useCallback } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { Film, X, Video, Plus, Trash2, Shuffle } from "lucide-react";
+import { Film, X, Video, Plus, Trash2, Shuffle, Sparkles } from "lucide-react";
 import { useProjectStore } from "../../store/useProjectStore";
+import type { OverlayEffectType } from "../../types";
 
 export function OverlayVideoPicker() {
-  const { overlayVideos, addOverlayVideos, removeOverlayVideo, clearOverlayVideos } =
+  const { overlayVideos, addOverlayVideos, removeOverlayVideo, clearOverlayVideos, renderSettings, updateRenderSettings } =
     useProjectStore();
 
   const handleAddVideos = useCallback(async () => {
@@ -131,12 +132,45 @@ export function OverlayVideoPicker() {
         </button>
       )}
 
+      {/* Particle Overlay Effects */}
+      <div className="pt-2 border-t border-[var(--color-border)]">
+        <div className="flex items-center gap-2 mb-2">
+          <Sparkles size={14} className="text-[var(--color-accent)]" />
+          <span className="text-xs font-semibold uppercase tracking-wider text-[var(--color-text-secondary)]">
+            Particle Atmosphere Effects
+          </span>
+        </div>
+        <div className="grid grid-cols-3 gap-1.5">
+          {([
+            { id: "none", label: "None", icon: "🚫" },
+            { id: "dust", label: "Floating Dust", icon: "🌌" },
+            { id: "snow", label: "Snowfall", icon: "❄️" },
+            { id: "rain", label: "Rain Streaks", icon: "🌧️" },
+            { id: "light_leak", label: "Light Leaks", icon: "💡" },
+            { id: "sparkles", label: "Sparkles", icon: "✨" },
+          ] as { id: OverlayEffectType; label: string; icon: string }[]).map((fx) => (
+            <button
+              key={fx.id}
+              className={`flex flex-col items-center p-2 rounded-lg border transition-all ${
+                renderSettings.overlayEffect === fx.id
+                  ? "border-[var(--color-accent)] bg-[var(--color-accent-dim)] text-[var(--color-accent-light)] font-semibold shadow-sm"
+                  : "border-[var(--color-border)] bg-[var(--color-surface-0)] text-[var(--color-text-secondary)] hover:border-[var(--color-border-hover)]"
+              }`}
+              onClick={() => updateRenderSettings({ overlayEffect: fx.id })}
+            >
+              <span className="text-sm">{fx.icon}</span>
+              <span className="text-[10px] font-medium mt-0.5 text-center leading-tight">{fx.label}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+
       {/* Info box */}
       <div className="bg-[var(--color-surface-0)] rounded-lg p-3 border border-[var(--color-border)]">
         <div className="flex items-start gap-2">
           <Shuffle size={12} className="text-[var(--color-accent)] mt-0.5 flex-shrink-0" />
           <p className="text-[11px] text-[var(--color-text-muted)] leading-relaxed">
-            Video footage akan di-<strong className="text-[var(--color-text-secondary)]">random shuffle</strong> dan di-loop terus-menerus hingga mengisi seluruh durasi audio. Footage di-blend menggunakan mode "Screen" (warna hitam menjadi transparan).
+            Video footage akan di-<strong className="text-[var(--color-text-secondary)]">random shuffle</strong> dan di-loop terus-menerus hingga mengisi seluruh durasi audio. Efek partikel (debu, salju, hujan, light leak) akan di-render di atas video secara live!
           </p>
         </div>
       </div>
