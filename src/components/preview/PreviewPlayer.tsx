@@ -96,32 +96,62 @@ export function PreviewPlayer() {
     }
   }, [centerLogo]);
 
-  // Handle track src change
+  // Synchronize track index and safety bounds when tracks list changes (e.g. project load/reset/track deleted)
+  useEffect(() => {
+    if (tracks.length === 0) {
+      setCurrentTrackIndex(0);
+      setIsPlaying(false);
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current.src = "";
+        setCurrentTime(0);
+      }
+    } else if (currentTrackIndex >= tracks.length) {
+      setCurrentTrackIndex(0);
+    }
+  }, [tracks, tracks.length]);
+
+  // Handle track src change and clean audio refresh
   useEffect(() => {
     if (!audioRef.current) return;
     if (currentTrack) {
-      audioRef.current.src = convertFileSrc(currentTrack.path);
-      audioRef.current.load();
-      if (isPlaying) {
-        audioRef.current.play().catch((err) => console.warn("Audio play error:", err));
+      const srcUrl = convertFileSrc(currentTrack.path);
+      if (audioRef.current.src !== srcUrl) {
+        audioRef.current.src = srcUrl;
+        audioRef.current.load();
+        setCurrentTime(0);
+        beatPulseRef.current = 0;
+        prevBassEnergyRef.current = 0;
+        if (isPlaying) {
+          audioRef.current.play().catch((err) => console.warn("Audio play error:", err));
+        }
       }
     } else {
       audioRef.current.pause();
       audioRef.current.src = "";
       setCurrentTime(0);
+      setIsPlaying(false);
     }
-  }, [currentTrackIndex, currentTrack?.path]);
+  }, [currentTrackIndex, currentTrack?.path, isPlaying]);
 
   // Load overlay video
   useEffect(() => {
-    if (overlayVideos.length > 0 && videoOverlayRef.current) {
-      videoOverlayRef.current.src = convertFileSrc(overlayVideos[0]);
-      videoOverlayRef.current.load();
-      if (isPlaying) {
-        videoOverlayRef.current.play().catch(() => {});
+    if (videoOverlayRef.current) {
+      if (overlayVideos.length > 0) {
+        const videoUrl = convertFileSrc(overlayVideos[0]);
+        if (videoOverlayRef.current.src !== videoUrl) {
+          videoOverlayRef.current.src = videoUrl;
+          videoOverlayRef.current.load();
+          if (isPlaying) {
+            videoOverlayRef.current.play().catch(() => {});
+          }
+        }
+      } else {
+        videoOverlayRef.current.pause();
+        videoOverlayRef.current.src = "";
       }
     }
-  }, [overlayVideos]);
+  }, [overlayVideos, isPlaying]);
 
   // Initialize Web Audio API & EQ Biquad Filters
   const initWebAudio = useCallback(() => {
