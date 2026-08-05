@@ -287,53 +287,75 @@ export function PreviewPlayer() {
       ctx.fillStyle = "#090d16";
       ctx.fillRect(0, 0, width, height);
 
-      // 2. Adaptive Bass Onset Detection for Jedag-Jedug simulation
+      // 2. Multi-Band Frequency Onset Detection for Jedag-Jedug
       const beatConfig = renderSettings.beatEffect;
+
+      // Auto-initialize Web Audio API if audio is playing but analyser is not yet attached
+      if (isPlaying && audioRef.current && !audioCtxRef.current) {
+        initWebAudio();
+      }
+      if (isPlaying && audioCtxRef.current && audioCtxRef.current.state === "suspended") {
+        audioCtxRef.current.resume().catch(() => {});
+      }
 
       if (beatConfig.enabled && analyserRef.current && isPlaying) {
         const freqData = new Uint8Array(analyserRef.current.frequencyBinCount);
         analyserRef.current.getByteFrequencyData(freqData);
 
-        // Low frequency / sub-bass energy (first 8 bins)
+        // Sub-bass / Kick energy (first 8 bins: 20Hz - 250Hz)
         let bassSum = 0;
-        for (let i = 0; i < 8; i++) {
-          bassSum += freqData[i];
-        }
-        const currentBass = bassSum / 8 / 255; // 0 to 1
-        const delta = currentBass - prevBassEnergyRef.current;
-        prevBassEnergyRef.current = currentBass;
+        for (let i = 0; i < 8; i++) bassSum += freqData[i];
+        const bassEnergy = bassSum / 8 / 255;
 
-        // Dynamic onset threshold (inverted sensitivity: 0.1 sensitivity = very sensitive, 1.0 = loud drops only)
-        const onsetThreshold = 0.04 + beatConfig.sensitivity * 0.12;
+        // Mid-High / Snare / Melody energy (bins 16..48: 500Hz - 4kHz)
+        let midHighSum = 0;
+        for (let i = 16; i < 48; i++) midHighSum += freqData[i];
+        const midHighEnergy = midHighSum / 32 / 255;
+
+        // Target Frequency Band energy selection
+        let currentEnergy = bassEnergy;
+        if (beatConfig.freqBand === "all") {
+          currentEnergy = bassEnergy * 0.70 + midHighEnergy * 0.50;
+        } else if (beatConfig.freqBand === "high") {
+          currentEnergy = midHighEnergy * 1.25;
+        }
+
+        const delta = currentEnergy - prevBassEnergyRef.current;
+        prevBassEnergyRef.current = currentEnergy;
+
+        // Inverted sensitivity threshold (0.1 sensitivity = ultra-responsive to every note)
+        const onsetThreshold = 0.02 + beatConfig.sensitivity * 0.08;
         const nowMs = performance.now();
 
-        // Enforce 130ms minimum gap between beat hits to prevent rapid chaotic jitter
-        if (delta > onsetThreshold && currentBass > 0.25 && nowMs - lastBeatTimeRef.current > 130) {
+        // 70ms minimum debounce for fast BPM tracks & rapid double kick hits
+        if (delta > onsetThreshold && currentEnergy > 0.04 && nowMs - lastBeatTimeRef.current > 70) {
           lastBeatTimeRef.current = nowMs;
-          beatPulseRef.current = Math.min(1.0, beatPulseRef.current + 0.85);
+          beatPulseRef.current = Math.min(1.0, beatPulseRef.current + 0.95);
         }
       }
 
-      // Exponential Decay Spring Physics (elastic bounce)
-      const decayRate = 0.94 - (beatConfig.decay / 20) * 0.12; // 0.82 to 0.94
+      // Harmonic Spring Decay (Fast initial punch, smooth elastic springback)
+      const decayRate = 0.94 - (beatConfig.decay / 20) * 0.14; // 0.80 to 0.94
       beatPulseRef.current *= decayRate;
       if (beatPulseRef.current < 0.005) beatPulseRef.current = 0;
 
       const p = beatPulseRef.current;
       const effectiveIntensity = beatConfig.enabled ? beatConfig.intensity : 0;
+      const style = beatConfig.motionStyle || "bounce";
 
       ctx.save();
 
-      // 3. Shake & Rotational Camera Tilt
+      // 3. Shake & 3D Rotational Camera Tilt (Exclusively applied to Main Background)
       let offsetX = 0;
       let offsetY = 0;
       let rotationAngle = 0;
 
       if (beatConfig.enabled && beatConfig.shake && p > 0.02) {
-        const shakePx = p * effectiveIntensity * 16;
-        offsetX = Math.sin(timeSec * 38) * shakePx;
-        offsetY = Math.cos(timeSec * 32) * shakePx * 0.7;
-        rotationAngle = Math.sin(timeSec * 28) * (p * effectiveIntensity * 0.03); // ~1.7 deg tilt
+        const shakeMult = style === "bounce" ? 1.3 : style === "punch" ? 1.7 : 1.0;
+        const shakePx = p * effectiveIntensity * 24 * shakeMult;
+        offsetX = Math.sin(timeSec * 48) * shakePx;
+        offsetY = Math.cos(timeSec * 40) * shakePx * 0.75;
+        rotationAngle = Math.sin(timeSec * 32) * (p * effectiveIntensity * 0.05 * shakeMult); // ~2.8 deg tilt
       }
 
       ctx.translate(width / 2 + offsetX, height / 2 + offsetY);
@@ -341,7 +363,7 @@ export function PreviewPlayer() {
         ctx.rotate(rotationAngle);
       }
 
-      // 4. Zoom Calculation (Ken Burns + Elastic Beat Zoom Bounce)
+      // 4. Zoom Calculation (Ken Burns + Harmonic Spring Recoil Bounce)
       let scaleFactor = 1.0;
 
       if (renderSettings.kenBurns) {
@@ -350,14 +372,18 @@ export function PreviewPlayer() {
       }
 
       if (beatConfig.enabled && beatConfig.zoom && p > 0.01) {
-        // Elastic spring curve: sharp punch on beat hit, smooth springback
-        const springBounce = Math.sin(Math.min(1, p * 1.2) * Math.PI * 0.5);
-        scaleFactor += springBounce * effectiveIntensity * 0.24;
+        const maxZoom = style === "punch" ? 0.45 : style === "bounce" ? 0.35 : style === "strobe" ? 0.25 : 0.16;
+        // Harmonic dampening curve: sharp initial punch + micro recoil bounce
+        const harmonicBounce = Math.sin(Math.min(1, p * 1.3) * Math.PI * 0.5) * (1.0 + 0.2 * Math.cos(p * Math.PI * 2));
+        scaleFactor += harmonicBounce * effectiveIntensity * maxZoom;
       }
 
       ctx.scale(scaleFactor, scaleFactor);
 
-      // 5. Render Background Image
+      // 5. Render Main Background Image or Overlay Video Footage
+      let hasDrawnBg = false;
+
+      // A. If Background Image exists, draw it with Beat Effect
       if (bgImageRef.current) {
         const img = bgImageRef.current;
         const imgAspect = img.width / img.height;
@@ -372,11 +398,73 @@ export function PreviewPlayer() {
           drawW = height * imgAspect;
         }
 
-        ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
-      } else {
-        // Fallback default background
-        ctx.fillStyle = "#1e293b";
+        const drawX = -drawW / 2;
+        const drawY = -drawH / 2;
+
+        ctx.drawImage(img, drawX, drawY, drawW, drawH);
+        hasDrawnBg = true;
+
+        // Dynamic RGB Chromatic Aberration Glitch Split on beat drop
+        if (beatConfig.enabled && beatConfig.rgbSplit && p > 0.03) {
+          const shiftX = p * effectiveIntensity * 20 * Math.cos(timeSec * 25);
+          const shiftY = p * effectiveIntensity * 14 * Math.sin(timeSec * 30);
+
+          ctx.save();
+          ctx.globalCompositeOperation = "screen";
+
+          // Red Channel Shift
+          ctx.globalAlpha = p * effectiveIntensity * 0.6;
+          ctx.fillStyle = "rgba(239, 68, 68, 0.6)";
+          ctx.drawImage(img, drawX + shiftX, drawY + shiftY, drawW, drawH);
+
+          // Cyan / Blue Channel Shift
+          ctx.fillStyle = "rgba(6, 182, 212, 0.6)";
+          ctx.drawImage(img, drawX - shiftX, drawY - shiftY, drawW, drawH);
+
+          ctx.restore();
+        }
+      }
+
+      // B. If Video Overlay Footage exists, draw video frame on background
+      if (videoOverlayRef.current && videoOverlayRef.current.readyState >= 2) {
+        const vid = videoOverlayRef.current;
+        const vidAspect = vid.videoWidth / vid.videoHeight || width / height;
+        const canvasAspect = width / height;
+
+        let drawW = width;
+        let drawH = height;
+
+        if (canvasAspect > vidAspect) {
+          drawH = width / vidAspect;
+        } else {
+          drawW = height * vidAspect;
+        }
+
+        const drawX = -drawW / 2;
+        const drawY = -drawH / 2;
+
+        ctx.save();
+        if (hasDrawnBg) ctx.globalAlpha = 0.75; // Blend footage over background image if both present
+        ctx.drawImage(vid, drawX, drawY, drawW, drawH);
+        ctx.restore();
+        hasDrawnBg = true;
+      }
+
+      // C. Fallback textured background if no image or video is loaded
+      if (!hasDrawnBg) {
+        ctx.fillStyle = "#0f172a";
         ctx.fillRect(-width / 2, -height / 2, width, height);
+
+        // Draw a grid pattern so movement/zoom/tilt is 100% visible even with fallback
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.08)";
+        ctx.lineWidth = 1;
+        const gridSize = 60;
+        for (let x = -width / 2; x <= width / 2; x += gridSize) {
+          ctx.beginPath(); ctx.moveTo(x, -height / 2); ctx.lineTo(x, height / 2); ctx.stroke();
+        }
+        for (let y = -height / 2; y <= height / 2; y += gridSize) {
+          ctx.beginPath(); ctx.moveTo(-width / 2, y); ctx.lineTo(width / 2, y); ctx.stroke();
+        }
       }
 
       ctx.restore();
@@ -395,77 +483,200 @@ export function PreviewPlayer() {
         ctx.restore();
       }
 
-      // 6.5 Render Particle Overlay Effects (Dust, Snow, Rain, Light Leaks, Sparkles)
+      // 6.5 Render Particle Overlay Effects (11 Independent Atmospheric Effects)
       const fx = renderSettings.overlayEffect;
+      const fxSettings = renderSettings.overlayEffectSettings || {
+        type: fx,
+        count: 60,
+        speed: 1.0,
+        size: 1.0,
+        opacity: 0.7,
+        color: "default",
+        reactToBeat: false,
+      };
+
       if (fx && fx !== "none") {
         ctx.save();
 
+        // Continuous monotonic time (seconds) - never resets on play/pause or state change
+        const particleTime = timestamp / 1000;
+        const count = fxSettings.count;
+        const speed = fxSettings.speed;
+        const sizeMult = fxSettings.size;
+        const baseOpacity = fxSettings.opacity;
+
+        // Color helper
+        const getFxColor = (defaultRgb: string, alpha: number): string => {
+          const a = Math.min(1.0, Math.max(0.0, alpha * baseOpacity));
+          switch (fxSettings.color) {
+            case "gold": return `rgba(251, 191, 36, ${a})`;
+            case "cyan": return `rgba(6, 182, 212, ${a})`;
+            case "pink": return `rgba(236, 72, 153, ${a})`;
+            case "red": return `rgba(239, 68, 68, ${a})`;
+            case "green": return `rgba(34, 197, 94, ${a})`;
+            case "purple": return `rgba(168, 85, 247, ${a})`;
+            case "white": return `rgba(255, 255, 255, ${a})`;
+            default: return defaultRgb.replace("ALPHA", a.toFixed(2));
+          }
+        };
+
         if (fx === "dust") {
           // Floating Dust Particles (Bokeh)
-          for (let i = 0; i < 60; i++) {
-            const px = ((Math.sin(i * 12.3 + timeSec * 0.2) * 0.5 + 0.5) * width);
-            const py = ((Math.cos(i * 34.1 + timeSec * 0.15) * 0.5 + 0.5) * height);
-            const pr = (1.5 + Math.sin(i + timeSec * 2) * 1.0) * (1 + p * 0.3);
-            const alpha = (0.2 + Math.sin(i * 3 + timeSec * 1.5) * 0.15) * (1 + p * 0.4);
-            ctx.fillStyle = `rgba(255, 255, 230, ${alpha})`;
+          for (let i = 0; i < count; i++) {
+            const t = particleTime * speed;
+            const px = ((Math.sin(i * 12.3 + t * 0.2) * 0.5 + 0.5) * width);
+            const py = ((Math.cos(i * 34.1 + t * 0.15) * 0.5 + 0.5) * height);
+            const pr = (1.5 + Math.sin(i + t * 2) * 1.0) * sizeMult;
+            const alpha = 0.3 + Math.sin(i * 3 + t * 1.5) * 0.2;
+            ctx.fillStyle = getFxColor("rgba(255, 255, 230, ALPHA)", alpha);
             ctx.beginPath();
-            ctx.arc(px, py, pr, 0, 2 * Math.PI);
+            ctx.arc(px, py, Math.max(0.5, pr), 0, 2 * Math.PI);
             ctx.fill();
           }
         } else if (fx === "snow") {
           // Falling Snowflakes
-          for (let i = 0; i < 80; i++) {
-            const speed = 40 + (i % 20) * 3;
-            const px = ((i * 17 + Math.sin(timeSec + i) * 25) % width);
-            const py = ((timeSec * speed + i * 31) % height);
-            const pr = 1.2 + (i % 4) * 0.8;
-            const alpha = 0.3 + (i % 3) * 0.2;
+          for (let i = 0; i < count; i++) {
+            const spd = (40 + (i % 20) * 4) * speed;
+            const px = ((i * 17 + Math.sin(particleTime * speed + i) * 25) % width);
+            const py = ((particleTime * spd + i * 31) % height);
+            const pr = (1.2 + (i % 4) * 0.8) * sizeMult;
+            const alpha = 0.4 + (i % 3) * 0.2;
 
-            ctx.fillStyle = `rgba(255, 255, 255, ${alpha})`;
+            ctx.fillStyle = getFxColor("rgba(255, 255, 255, ALPHA)", alpha);
             ctx.beginPath();
-            ctx.arc(px, py, pr, 0, 2 * Math.PI);
+            ctx.arc(px, py, Math.max(0.5, pr), 0, 2 * Math.PI);
             ctx.fill();
           }
         } else if (fx === "rain") {
           // Diagonal Fast Rain Streaks
-          ctx.strokeStyle = "rgba(200, 225, 255, 0.4)";
-          ctx.lineWidth = 1.2;
-          for (let i = 0; i < 90; i++) {
-            const speed = 350 + (i % 10) * 30;
-            const px = ((i * 23 + timeSec * 80) % (width + 200)) - 100;
-            const py = ((timeSec * speed + i * 47) % (height + 100)) - 50;
+          ctx.lineWidth = 1.2 * sizeMult;
+          for (let i = 0; i < count; i++) {
+            const spd = (350 + (i % 10) * 35) * speed;
+            const px = ((i * 23 + particleTime * 80 * speed) % (width + 200)) - 100;
+            const py = ((particleTime * spd + i * 47) % (height + 100)) - 50;
 
+            ctx.strokeStyle = getFxColor("rgba(200, 225, 255, ALPHA)", 0.5);
             ctx.beginPath();
             ctx.moveTo(px, py);
-            ctx.lineTo(px - 8, py + 22);
+            ctx.lineTo(px - 8 * sizeMult, py + 22 * sizeMult);
             ctx.stroke();
           }
         } else if (fx === "light_leak") {
           // Cinematic Warm Light Leaks
-          const leakPulse = (Math.sin(timeSec * 0.8) * 0.5 + 0.5) * 0.35 + 0.15;
-          const grad = ctx.createRadialGradient(width * 0.1, height * 0.1, 10, width * 0.2, height * 0.2, width * 0.6);
-          grad.addColorStop(0, `rgba(251, 191, 36, ${leakPulse})`);
-          grad.addColorStop(0.5, `rgba(236, 72, 153, ${leakPulse * 0.5})`);
+          const leakPulse = (Math.sin(particleTime * 0.8 * speed) * 0.5 + 0.5) * 0.35 + 0.15;
+          const grad = ctx.createRadialGradient(width * 0.1, height * 0.1, 10, width * 0.2, height * 0.2, width * 0.6 * sizeMult);
+          const col0 = getFxColor("rgba(251, 191, 36, ALPHA)", leakPulse);
+          const col1 = getFxColor("rgba(236, 72, 153, ALPHA)", leakPulse * 0.5);
+          grad.addColorStop(0, col0);
+          grad.addColorStop(0.5, col1);
           grad.addColorStop(1, "rgba(0, 0, 0, 0)");
 
           ctx.fillStyle = grad;
           ctx.fillRect(0, 0, width, height);
         } else if (fx === "sparkles") {
           // Twinkling Star Sparkles
-          for (let i = 0; i < 50; i++) {
+          for (let i = 0; i < count; i++) {
             const px = ((i * 41 + 50) % width);
             const py = ((i * 67 + 30) % height);
-            const alpha = Math.max(0, Math.sin(timeSec * 3 + i * 2));
-            const size = (3 + Math.sin(timeSec * 4 + i) * 2);
+            const alpha = Math.max(0, Math.sin(particleTime * 3 * speed + i * 2));
+            const sz = (3 + Math.sin(particleTime * 4 * speed + i) * 2) * sizeMult;
 
             if (alpha > 0.1) {
-              ctx.strokeStyle = `rgba(255, 255, 255, ${alpha * 0.8})`;
-              ctx.lineWidth = 1;
+              ctx.strokeStyle = getFxColor("rgba(255, 255, 255, ALPHA)", alpha * 0.8);
+              ctx.lineWidth = 1 * sizeMult;
               ctx.beginPath();
-              ctx.moveTo(px - size, py); ctx.lineTo(px + size, py);
-              ctx.moveTo(px, py - size); ctx.lineTo(px, py + size);
+              ctx.moveTo(px - sz, py); ctx.lineTo(px + sz, py);
+              ctx.moveTo(px, py - sz); ctx.lineTo(px, py + sz);
               ctx.stroke();
             }
+          }
+        } else if (fx === "embers") {
+          // Floating Fire Embers (Ash Particles Rising Up)
+          for (let i = 0; i < count; i++) {
+            const spd = (30 + (i % 15) * 3) * speed;
+            const px = ((i * 19 + Math.sin(particleTime * speed * 1.5 + i) * 30) % width);
+            const py = (height - ((particleTime * spd + i * 37) % height));
+            const pr = (1.0 + (i % 3) * 0.7) * sizeMult;
+            const alpha = 0.4 + Math.sin(i * 2 + particleTime * 2 * speed) * 0.3;
+
+            ctx.fillStyle = getFxColor("rgba(239, 68, 68, ALPHA)", alpha);
+            ctx.beginPath();
+            ctx.arc(px, py, Math.max(0.5, pr), 0, 2 * Math.PI);
+            ctx.fill();
+          }
+        } else if (fx === "bubbles") {
+          // Floating Bubbles / Translucent Orbs
+          for (let i = 0; i < count; i++) {
+            const spd = (25 + (i % 12) * 2.5) * speed;
+            const px = ((i * 29 + Math.sin(particleTime * speed * 0.8 + i) * 20) % width);
+            const py = (height - ((particleTime * spd + i * 43) % (height + 80)));
+            const pr = (3 + (i % 5) * 2.5) * sizeMult;
+            const alpha = 0.35 + (i % 3) * 0.15;
+
+            ctx.lineWidth = 1.2 * sizeMult;
+            ctx.strokeStyle = getFxColor("rgba(6, 182, 212, ALPHA)", alpha);
+            ctx.beginPath();
+            ctx.arc(px, py, Math.max(1, pr), 0, 2 * Math.PI);
+            ctx.stroke();
+
+            // Inner bubble reflection highlight
+            ctx.fillStyle = getFxColor("rgba(255, 255, 255, ALPHA)", alpha * 0.6);
+            ctx.beginPath();
+            ctx.arc(px - pr * 0.3, py - pr * 0.3, Math.max(0.5, pr * 0.25), 0, 2 * Math.PI);
+            ctx.fill();
+          }
+        } else if (fx === "cosmic") {
+          // Cosmic Nebula & Starfield
+          const nebPulse = (Math.sin(particleTime * 0.5 * speed) * 0.5 + 0.5) * 0.2 + 0.1;
+          const nebGrad = ctx.createRadialGradient(width * 0.5, height * 0.5, 40, width * 0.5, height * 0.5, width * 0.7 * sizeMult);
+          nebGrad.addColorStop(0, getFxColor("rgba(168, 85, 247, ALPHA)", nebPulse));
+          nebGrad.addColorStop(0.5, getFxColor("rgba(6, 182, 212, ALPHA)", nebPulse * 0.4));
+          nebGrad.addColorStop(1, "rgba(0, 0, 0, 0)");
+          ctx.fillStyle = nebGrad;
+          ctx.fillRect(0, 0, width, height);
+
+          // Starfield
+          for (let i = 0; i < count; i++) {
+            const px = ((i * 53 + 20) % width);
+            const py = ((i * 79 + 40) % height);
+            const alpha = Math.sin(particleTime * 2 * speed + i * 3) * 0.4 + 0.5;
+            const pr = (0.8 + (i % 3) * 0.6) * sizeMult;
+
+            ctx.fillStyle = getFxColor("rgba(255, 255, 255, ALPHA)", alpha);
+            ctx.beginPath();
+            ctx.arc(px, py, Math.max(0.5, pr), 0, 2 * Math.PI);
+            ctx.fill();
+          }
+        } else if (fx === "cyber_rain") {
+          // Cyberpunk Neon Digital Rain
+          ctx.lineWidth = 1.5 * sizeMult;
+          for (let i = 0; i < count; i++) {
+            const spd = (200 + (i % 15) * 20) * speed;
+            const px = ((i * 19) % width);
+            const py = ((particleTime * spd + i * 53) % (height + 80)) - 40;
+            const trailLen = (15 + (i % 4) * 8) * sizeMult;
+
+            ctx.strokeStyle = getFxColor("rgba(34, 197, 94, ALPHA)", 0.6);
+            ctx.beginPath();
+            ctx.moveTo(px, py);
+            ctx.lineTo(px, py - trailLen);
+            ctx.stroke();
+          }
+        } else if (fx === "hearts") {
+          // Floating Hearts
+          for (let i = 0; i < count; i++) {
+            const spd = (25 + (i % 10) * 3) * speed;
+            const px = ((i * 29 + Math.sin(particleTime * speed + i) * 20) % width);
+            const py = (height - ((particleTime * spd + i * 47) % (height + 50)));
+            const hs = (4 + (i % 3) * 2) * sizeMult;
+            const alpha = 0.5 + (i % 3) * 0.25;
+
+            ctx.fillStyle = getFxColor("rgba(236, 72, 153, ALPHA)", alpha);
+            ctx.beginPath();
+            ctx.moveTo(px, py);
+            ctx.bezierCurveTo(px - hs, py - hs, px - hs * 1.5, py + hs * 0.5, px, py + hs * 1.5);
+            ctx.bezierCurveTo(px + hs * 1.5, py + hs * 0.5, px + hs, py - hs, px, py);
+            ctx.fill();
           }
         }
 

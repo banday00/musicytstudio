@@ -68,6 +68,15 @@ export interface StartRenderParams {
     center_logo: string | null;
     overlay_video: string[] | null;
     overlay_effect: string;
+    overlay_effect_settings: {
+      type: string;
+      count: number;
+      speed: number;
+      size: number;
+      opacity: number;
+      color: string;
+      react_to_beat: boolean;
+    };
     eq_bands: Record<string, number>;
     fast_mode: boolean;
     fps: number;
@@ -81,6 +90,9 @@ export interface StartRenderParams {
     progress_bar: boolean;
     beat_effect: {
       enabled: boolean;
+      motion_style: string;
+      freq_band: string;
+      rgb_split: boolean;
       zoom: boolean;
       flash: boolean;
       shake: boolean;

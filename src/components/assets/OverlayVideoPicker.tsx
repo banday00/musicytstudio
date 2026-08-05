@@ -1,8 +1,8 @@
 import { useCallback } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { Film, X, Video, Plus, Trash2, Shuffle, Sparkles } from "lucide-react";
+import { Film, X, Video, Plus, Trash2, Shuffle, Sparkles, Sliders } from "lucide-react";
 import { useProjectStore } from "../../store/useProjectStore";
-import type { OverlayEffectType } from "../../types";
+import type { OverlayEffectType, OverlayEffectColor } from "../../types";
 
 export function OverlayVideoPicker() {
   const { overlayVideos, addOverlayVideos, removeOverlayVideo, clearOverlayVideos, renderSettings, updateRenderSettings } =
@@ -134,12 +134,21 @@ export function OverlayVideoPicker() {
 
       {/* Particle Overlay Effects */}
       <div className="pt-2 border-t border-[var(--color-border)]">
-        <div className="flex items-center gap-2 mb-2">
-          <Sparkles size={14} className="text-[var(--color-accent)]" />
-          <span className="text-xs font-semibold uppercase tracking-wider text-[var(--color-text-secondary)]">
-            Particle Atmosphere Effects
-          </span>
+        <div className="flex items-center justify-between mb-2">
+          <div className="flex items-center gap-2">
+            <Sparkles size={14} className="text-[var(--color-accent)]" />
+            <span className="text-xs font-semibold uppercase tracking-wider text-[var(--color-text-secondary)]">
+              Particle Atmosphere Effects
+            </span>
+          </div>
+          {renderSettings.overlayEffect !== "none" && (
+            <span className="text-[10px] text-[var(--color-accent)] bg-[var(--color-accent-dim)] px-2 py-0.5 rounded-full font-medium">
+              Active: {renderSettings.overlayEffect}
+            </span>
+          )}
         </div>
+
+        {/* 11 Particle Effect Options Grid */}
         <div className="grid grid-cols-3 gap-1.5">
           {([
             { id: "none", label: "None", icon: "🚫" },
@@ -148,12 +157,17 @@ export function OverlayVideoPicker() {
             { id: "rain", label: "Rain Streaks", icon: "🌧️" },
             { id: "light_leak", label: "Light Leaks", icon: "💡" },
             { id: "sparkles", label: "Sparkles", icon: "✨" },
+            { id: "embers", label: "Fire Embers", icon: "🔥" },
+            { id: "bubbles", label: "Bubbles", icon: "🫧" },
+            { id: "cosmic", label: "Cosmic Nebula", icon: "🌌✨" },
+            { id: "cyber_rain", label: "Cyber Rain", icon: "📟" },
+            { id: "hearts", label: "Hearts", icon: "💕" },
           ] as { id: OverlayEffectType; label: string; icon: string }[]).map((fx) => (
             <button
               key={fx.id}
-              className={`flex flex-col items-center p-2 rounded-lg border transition-all ${
+              className={`flex flex-col items-center p-2 rounded-lg border transition-all cursor-pointer ${
                 renderSettings.overlayEffect === fx.id
-                  ? "border-[var(--color-accent)] bg-[var(--color-accent-dim)] text-[var(--color-accent-light)] font-semibold shadow-sm"
+                  ? "border-[var(--color-accent)] bg-[var(--color-accent-dim)] text-[var(--color-accent-light)] font-semibold shadow-sm scale-[1.02]"
                   : "border-[var(--color-border)] bg-[var(--color-surface-0)] text-[var(--color-text-secondary)] hover:border-[var(--color-border-hover)]"
               }`}
               onClick={() => updateRenderSettings({ overlayEffect: fx.id })}
@@ -163,6 +177,181 @@ export function OverlayVideoPicker() {
             </button>
           ))}
         </div>
+
+        {/* Particle Customization Sliders Panel */}
+        {renderSettings.overlayEffect !== "none" && (
+          <div className="mt-3 p-3 rounded-xl border border-[var(--color-accent)]/30 bg-[var(--color-surface-0)] space-y-3 shadow-inner">
+            <div className="flex items-center justify-between border-b border-[var(--color-border)]/50 pb-1.5">
+              <span className="text-[11px] font-semibold text-[var(--color-accent)] uppercase tracking-wide flex items-center gap-1">
+                <Sliders size={12} /> Custom Effect Settings
+              </span>
+              <button
+                className="text-[10px] text-[var(--color-text-muted)] hover:text-[var(--color-accent)] underline"
+                onClick={() =>
+                  updateRenderSettings({
+                    overlayEffectSettings: {
+                      type: renderSettings.overlayEffect,
+                      count: 60,
+                      speed: 1.0,
+                      size: 1.0,
+                      opacity: 0.7,
+                      color: "default",
+                      reactToBeat: true,
+                    },
+                  })
+                }
+              >
+                Reset Default
+              </button>
+            </div>
+
+            {/* Density / Count Slider */}
+            <div>
+              <div className="flex justify-between text-[11px] mb-1">
+                <span className="text-[var(--color-text-muted)]">Density / Count</span>
+                <span className="font-medium text-[var(--color-text-primary)]">
+                  {renderSettings.overlayEffectSettings.count} particles
+                </span>
+              </div>
+              <input
+                type="range"
+                min={10}
+                max={200}
+                step={5}
+                value={renderSettings.overlayEffectSettings.count}
+                onChange={(e) =>
+                  updateRenderSettings({
+                    overlayEffectSettings: {
+                      ...renderSettings.overlayEffectSettings,
+                      count: parseInt(e.target.value),
+                    },
+                  })
+                }
+                className="w-full accent-[var(--color-accent)] h-1.5 rounded bg-[var(--color-surface-2)]"
+              />
+            </div>
+
+            {/* Movement Speed Slider */}
+            <div>
+              <div className="flex justify-between text-[11px] mb-1">
+                <span className="text-[var(--color-text-muted)]">Movement Speed</span>
+                <span className="font-medium text-[var(--color-text-primary)]">
+                  {renderSettings.overlayEffectSettings.speed.toFixed(1)}x
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0.2}
+                max={3.0}
+                step={0.1}
+                value={renderSettings.overlayEffectSettings.speed}
+                onChange={(e) =>
+                  updateRenderSettings({
+                    overlayEffectSettings: {
+                      ...renderSettings.overlayEffectSettings,
+                      speed: parseFloat(e.target.value),
+                    },
+                  })
+                }
+                className="w-full accent-[var(--color-accent)] h-1.5 rounded bg-[var(--color-surface-2)]"
+              />
+            </div>
+
+            {/* Size Scale Slider */}
+            <div>
+              <div className="flex justify-between text-[11px] mb-1">
+                <span className="text-[var(--color-text-muted)]">Particle Size</span>
+                <span className="font-medium text-[var(--color-text-primary)]">
+                  {renderSettings.overlayEffectSettings.size.toFixed(1)}x
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0.5}
+                max={3.0}
+                step={0.1}
+                value={renderSettings.overlayEffectSettings.size}
+                onChange={(e) =>
+                  updateRenderSettings({
+                    overlayEffectSettings: {
+                      ...renderSettings.overlayEffectSettings,
+                      size: parseFloat(e.target.value),
+                    },
+                  })
+                }
+                className="w-full accent-[var(--color-accent)] h-1.5 rounded bg-[var(--color-surface-2)]"
+              />
+            </div>
+
+            {/* Opacity / Transparency Slider */}
+            <div>
+              <div className="flex justify-between text-[11px] mb-1">
+                <span className="text-[var(--color-text-muted)]">Opacity</span>
+                <span className="font-medium text-[var(--color-text-primary)]">
+                  {Math.round(renderSettings.overlayEffectSettings.opacity * 100)}%
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0.1}
+                max={1.0}
+                step={0.05}
+                value={renderSettings.overlayEffectSettings.opacity}
+                onChange={(e) =>
+                  updateRenderSettings({
+                    overlayEffectSettings: {
+                      ...renderSettings.overlayEffectSettings,
+                      opacity: parseFloat(e.target.value),
+                    },
+                  })
+                }
+                className="w-full accent-[var(--color-accent)] h-1.5 rounded bg-[var(--color-surface-2)]"
+              />
+            </div>
+
+            {/* Color Palette Selector */}
+            <div>
+              <span className="text-[11px] text-[var(--color-text-muted)] block mb-1.5">
+                Particle Color Palette
+              </span>
+              <div className="grid grid-cols-4 gap-1.5">
+                {([
+                  { id: "default", label: "Default", color: "#e2e8f0" },
+                  { id: "gold", label: "Gold", color: "#fbbf24" },
+                  { id: "cyan", label: "Cyan", color: "#06b6d4" },
+                  { id: "pink", label: "Pink", color: "#ec4899" },
+                  { id: "red", label: "Fire Red", color: "#ef4444" },
+                  { id: "green", label: "Neon Green", color: "#22c55e" },
+                  { id: "purple", label: "Purple", color: "#a855f7" },
+                  { id: "white", label: "Pure White", color: "#ffffff" },
+                ] as { id: OverlayEffectColor; label: string; color: string }[]).map((c) => (
+                  <button
+                    key={c.id}
+                    className={`flex items-center gap-1.5 p-1.5 rounded border text-[10px] font-medium transition-all cursor-pointer ${
+                      renderSettings.overlayEffectSettings.color === c.id
+                        ? "border-[var(--color-accent)] bg-[var(--color-accent-dim)] text-[var(--color-accent-light)] font-bold shadow-sm"
+                        : "border-[var(--color-border)] hover:border-[var(--color-border-hover)] text-[var(--color-text-secondary)]"
+                    }`}
+                    onClick={() =>
+                      updateRenderSettings({
+                        overlayEffectSettings: {
+                          ...renderSettings.overlayEffectSettings,
+                          color: c.id,
+                        },
+                      })
+                    }
+                  >
+                    <span
+                      className="w-2.5 h-2.5 rounded-full border border-black/20 flex-shrink-0"
+                      style={{ backgroundColor: c.color }}
+                    />
+                    <span className="truncate">{c.label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Info box */}

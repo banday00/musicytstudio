@@ -70,6 +70,7 @@ function App() {
           centerLogo: store.centerLogo,
           overlayVideos: store.overlayVideos,
           overlayEffect: store.renderSettings.overlayEffect,
+          overlayEffectSettings: store.renderSettings.overlayEffectSettings,
           fastMode: store.renderSettings.fastMode,
           fps: store.renderSettings.fps,
           kenBurns: store.renderSettings.kenBurns,

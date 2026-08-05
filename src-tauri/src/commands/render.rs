@@ -24,7 +24,8 @@ pub struct RenderSettings {
     pub output_filename: String,
     pub background_image: Option<String>,
     pub overlay_video: Option<Vec<String>>,  // multiple footage videos
-    pub overlay_effect: Option<String>,      // "none" | "dust" | "snow" | "rain" | "light_leak" | "sparkles"
+    pub overlay_effect: Option<String>,      // "none" | "dust" | "snow" | "rain" | "light_leak" | "sparkles" | "embers" | "bubbles" | "cosmic" | "cyber_rain" | "hearts"
+    pub overlay_effect_settings: Option<OverlayEffectConfig>,
     pub center_logo: Option<String>,
     pub eq_bands: HashMap<String, f64>,
     pub fast_mode: bool,
@@ -41,8 +42,22 @@ pub struct RenderSettings {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct OverlayEffectConfig {
+    pub r#type: String,
+    pub count: u32,
+    pub speed: f64,
+    pub size: f64,
+    pub opacity: f64,
+    pub color: String,
+    pub react_to_beat: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct BeatEffectConfig {
     pub enabled: bool,
+    pub motion_style: Option<String>,
+    pub freq_band: Option<String>,
+    pub rgb_split: Option<bool>,
     pub zoom: bool,
     pub flash: bool,
     pub shake: bool,

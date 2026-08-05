@@ -19,7 +19,40 @@ export interface FootageItem {
 export type VisualizerShape = "none" | "waveform" | "eq_bars" | "circular" | "glowing_orb";
 export type VisualizerPosition = "bottom" | "center" | "top" | "custom";
 export type VisualizerColor = "white" | "cyan" | "pink" | "gold" | "purple" | "rainbow";
-export type OverlayEffectType = "none" | "dust" | "snow" | "rain" | "light_leak" | "sparkles";
+export type OverlayEffectType =
+  | "none"
+  | "dust"
+  | "snow"
+  | "rain"
+  | "light_leak"
+  | "sparkles"
+  | "embers"
+  | "bubbles"
+  | "cosmic"
+  | "cyber_rain"
+  | "hearts";
+
+export type OverlayEffectColor = "default" | "gold" | "cyan" | "pink" | "red" | "green" | "purple" | "white";
+
+export interface OverlayEffectSettings {
+  type: OverlayEffectType;
+  count: number;        // 10 to 200 (default: 60)
+  speed: number;        // 0.2 to 3.0 (default: 1.0)
+  size: number;         // 0.5 to 3.0 (default: 1.0)
+  opacity: number;      // 0.1 to 1.0 (default: 0.7)
+  color: OverlayEffectColor;
+  reactToBeat: boolean; // pulse size/speed on bass drop
+}
+
+export const DEFAULT_OVERLAY_EFFECT_SETTINGS: OverlayEffectSettings = {
+  type: "none",
+  count: 60,
+  speed: 1.0,
+  size: 1.0,
+  opacity: 0.7,
+  color: "default",
+  reactToBeat: true,
+};
 
 export interface RenderSettings {
   resolution: "720p" | "1080p" | "4k";
@@ -30,6 +63,7 @@ export interface RenderSettings {
   centerLogo: string | null;
   overlayVideos: string[];   // multiple footage videos
   overlayEffect: OverlayEffectType;
+  overlayEffectSettings: OverlayEffectSettings;
   eqBands: Record<string, number>;
   kenBurns: boolean;
   progressBar: boolean;
@@ -46,12 +80,14 @@ export interface RenderSettings {
 
 export type FlarePreset = "none" | "soft" | "hard" | "cinematic";
 
-// ==========================================
-// Beat Effect Types (Jedag-Jedug)
-// ==========================================
+export type BeatMotionStyle = "bounce" | "punch" | "strobe" | "smooth";
+export type BeatFreqBand = "all" | "bass" | "high";
 
 export interface BeatEffectSettings {
   enabled: boolean;
+  motionStyle: BeatMotionStyle;
+  freqBand: BeatFreqBand;
+  rgbSplit: boolean;   // RGB Chromatic Glitch Split on beat hit
   zoom: boolean;       // zoom pulse effect
   flash: boolean;      // brightness flash effect
   shake: boolean;      // camera shake effect
@@ -63,10 +99,10 @@ export interface BeatEffectSettings {
 export type BeatEffectPreset = "off" | "soft" | "hard" | "extreme" | "custom";
 
 export const BEAT_EFFECT_PRESETS: Record<Exclude<BeatEffectPreset, "custom">, BeatEffectSettings> = {
-  off:      { enabled: false, zoom: false, flash: false, shake: false, sensitivity: 0.5, intensity: 0.5, decay: 10 },
-  soft:     { enabled: true,  zoom: true,  flash: true,  shake: false, sensitivity: 0.7, intensity: 0.3, decay: 8 },
-  hard:     { enabled: true,  zoom: true,  flash: true,  shake: true,  sensitivity: 0.5, intensity: 0.6, decay: 12 },
-  extreme:  { enabled: true,  zoom: true,  flash: true,  shake: true,  sensitivity: 0.3, intensity: 0.9, decay: 15 },
+  off:      { enabled: false, motionStyle: "bounce", freqBand: "all",  rgbSplit: false, zoom: false, flash: false, shake: false, sensitivity: 0.5, intensity: 0.5, decay: 10 },
+  soft:     { enabled: true,  motionStyle: "smooth", freqBand: "all",  rgbSplit: false, zoom: true,  flash: true,  shake: false, sensitivity: 0.7, intensity: 0.35, decay: 8 },
+  hard:     { enabled: true,  motionStyle: "bounce", freqBand: "all",  rgbSplit: true,  zoom: true,  flash: true,  shake: true,  sensitivity: 0.5, intensity: 0.65, decay: 12 },
+  extreme:  { enabled: true,  motionStyle: "punch",  freqBand: "bass", rgbSplit: true,  zoom: true,  flash: true,  shake: true,  sensitivity: 0.3, intensity: 0.95, decay: 15 },
 };
 
 export const DEFAULT_BEAT_EFFECT: BeatEffectSettings = { ...BEAT_EFFECT_PRESETS.off };

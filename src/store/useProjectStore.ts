@@ -7,8 +7,14 @@ import type {
   EqPresetName,
   BeatEffectSettings,
   BeatEffectPreset,
+  OverlayEffectSettings,
 } from "../types";
-import { EQ_PRESETS, BEAT_EFFECT_PRESETS, DEFAULT_BEAT_EFFECT } from "../types";
+import {
+  EQ_PRESETS,
+  BEAT_EFFECT_PRESETS,
+  DEFAULT_BEAT_EFFECT,
+  DEFAULT_OVERLAY_EFFECT_SETTINGS,
+} from "../types";
 
 interface ProjectStore {
   // ==========================================
@@ -34,6 +40,7 @@ interface ProjectStore {
   // ==========================================
   renderSettings: RenderSettings;
   updateRenderSettings: (settings: Partial<RenderSettings>) => void;
+  updateOverlayEffectSettings: (settings: Partial<OverlayEffectSettings>) => void;
 
   // ==========================================
   // EQ
@@ -105,6 +112,7 @@ const DEFAULT_RENDER_SETTINGS: RenderSettings = {
   centerLogo: null,
   overlayVideos: [],
   overlayEffect: "none",
+  overlayEffectSettings: { ...DEFAULT_OVERLAY_EFFECT_SETTINGS },
   eqBands: { ...DEFAULT_EQ },
   fastMode: false,
   kenBurns: false,
@@ -156,9 +164,33 @@ export const useProjectStore = create<ProjectStore>((set) => ({
   // Render Settings
   // ==========================================
   renderSettings: { ...DEFAULT_RENDER_SETTINGS },
-  updateRenderSettings: (settings) =>
+  updateRenderSettings: (newSettings) =>
+    set((state) => {
+      const updatedOverlayFx = newSettings.overlayEffect !== undefined ? newSettings.overlayEffect : state.renderSettings.overlayEffect;
+      const updatedFxSettings = {
+        ...state.renderSettings.overlayEffectSettings,
+        ...(newSettings.overlayEffectSettings || {}),
+        type: updatedOverlayFx,
+      };
+      return {
+        renderSettings: {
+          ...state.renderSettings,
+          ...newSettings,
+          overlayEffect: updatedOverlayFx,
+          overlayEffectSettings: updatedFxSettings,
+        },
+        isDirty: true,
+      };
+    }),
+  updateOverlayEffectSettings: (fxSettings) =>
     set((state) => ({
-      renderSettings: { ...state.renderSettings, ...settings },
+      renderSettings: {
+        ...state.renderSettings,
+        overlayEffectSettings: {
+          ...state.renderSettings.overlayEffectSettings,
+          ...fxSettings,
+        },
+      },
       isDirty: true,
     })),
 
@@ -300,10 +332,17 @@ export const useProjectStore = create<ProjectStore>((set) => ({
     } else if (data.overlayVideo && typeof data.overlayVideo === 'string') {
       videos = [data.overlayVideo];
     }
-    // Backward compat: old projects don't have beatEffect
+    // Backward compat: old projects don't have beatEffect or missing beatEffect properties
     const mergedSettings = { ...DEFAULT_RENDER_SETTINGS, ...data.renderSettings };
-    if (!mergedSettings.beatEffect) {
-      mergedSettings.beatEffect = { ...DEFAULT_BEAT_EFFECT };
+    mergedSettings.beatEffect = {
+      ...DEFAULT_BEAT_EFFECT,
+      ...(mergedSettings.beatEffect || {}),
+    };
+    if (!mergedSettings.overlayEffectSettings) {
+      mergedSettings.overlayEffectSettings = {
+        ...DEFAULT_OVERLAY_EFFECT_SETTINGS,
+        type: mergedSettings.overlayEffect || "none",
+      };
     }
     set({
       tracks: data.tracks,

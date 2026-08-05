@@ -19,7 +19,7 @@ import {
 } from "lucide-react";
 import { useProjectStore } from "../../store/useProjectStore";
 import { checkGpuAvailable, startRender } from "../../lib/tauri";
-import type { GpuInfo, RenderJob, BeatEffectPreset, VisualizerShape, VisualizerPosition, VisualizerColor } from "../../types";
+import type { GpuInfo, RenderJob, BeatEffectPreset, BeatMotionStyle, BeatFreqBand, VisualizerShape, VisualizerPosition, VisualizerColor } from "../../types";
 
 export function RenderSettings() {
   const {
@@ -121,6 +121,15 @@ export function RenderSettings() {
           center_logo: centerLogo,
           overlay_video: overlayVideos.length > 0 ? overlayVideos : null,
           overlay_effect: renderSettings.overlayEffect,
+          overlay_effect_settings: {
+            type: renderSettings.overlayEffectSettings.type,
+            count: renderSettings.overlayEffectSettings.count,
+            speed: renderSettings.overlayEffectSettings.speed,
+            size: renderSettings.overlayEffectSettings.size,
+            opacity: renderSettings.overlayEffectSettings.opacity,
+            color: renderSettings.overlayEffectSettings.color,
+            react_to_beat: renderSettings.overlayEffectSettings.reactToBeat,
+          },
           eq_bands: eqBands,
           fast_mode: renderSettings.fastMode && renderSettings.visualizer === "none",
           fps: renderSettings.fps,
@@ -134,6 +143,9 @@ export function RenderSettings() {
           progress_bar: renderSettings.progressBar,
           beat_effect: renderSettings.beatEffect.enabled ? {
             enabled: true,
+            motion_style: renderSettings.beatEffect.motionStyle,
+            freq_band: renderSettings.beatEffect.freqBand,
+            rgb_split: renderSettings.beatEffect.rgbSplit,
             zoom: renderSettings.beatEffect.zoom,
             flash: renderSettings.beatEffect.flash,
             shake: renderSettings.beatEffect.shake,
@@ -544,21 +556,82 @@ export function RenderSettings() {
 
         {/* Custom Settings Panel */}
         {beatEffectPreset === "custom" && (
-          <div className="mt-3 p-3 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-0)] space-y-3">
+          <div className="mt-3 p-3 rounded-xl border border-[var(--color-accent)]/30 bg-[var(--color-surface-0)] space-y-3 shadow-inner">
+            {/* Motion Style Selection */}
+            <div>
+              <span className="text-[10px] font-medium text-[var(--color-text-muted)] uppercase tracking-wide block mb-1.5">
+                Jedag-Jedug Motion Style
+              </span>
+              <div className="grid grid-cols-2 gap-1.5">
+                {([
+                  { id: "bounce", label: "CapCut Bounce", desc: "Zoom + 3D Tilt", icon: "⚡" },
+                  { id: "punch", label: "Heavy Bass Drop", desc: "Heavy Zoom Hit", icon: "💥" },
+                  { id: "strobe", label: "Strobe Party", desc: "Flash + RGB Split", icon: "💡" },
+                  { id: "smooth", label: "Smooth Rhythm", desc: "Gentle Flow", icon: "🌊" },
+                ] as { id: BeatMotionStyle; label: string; desc: string; icon: string }[]).map((style) => (
+                  <button
+                    key={style.id}
+                    className={`flex items-center gap-2 p-2 rounded-lg border text-left transition-all cursor-pointer ${
+                      renderSettings.beatEffect.motionStyle === style.id
+                        ? "border-[var(--color-accent)] bg-[var(--color-accent-dim)] text-[var(--color-accent-light)] font-semibold shadow-sm"
+                        : "border-[var(--color-border)] bg-[var(--color-bg)] text-[var(--color-text-secondary)] hover:border-[var(--color-border-hover)]"
+                    }`}
+                    onClick={() => updateBeatEffect({ motionStyle: style.id, enabled: true })}
+                  >
+                    <span className="text-base flex-shrink-0">{style.icon}</span>
+                    <div className="min-w-0">
+                      <div className="text-[10px] font-semibold truncate">{style.label}</div>
+                      <div className="text-[8px] text-[var(--color-text-muted)] truncate">{style.desc}</div>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Target Frequency Trigger */}
+            <div>
+              <span className="text-[10px] font-medium text-[var(--color-text-muted)] uppercase tracking-wide block mb-1.5">
+                Music Beat Trigger (Target Frequency)
+              </span>
+              <div className="grid grid-cols-3 gap-1.5">
+                {([
+                  { id: "all", label: "All Notes", desc: "Kick, Snare & Melody", icon: "🎵" },
+                  { id: "bass", label: "Bass Only", desc: "Kick & Sub-Bass", icon: "🔊" },
+                  { id: "high", label: "High / Snare", desc: "Snare & Hi-Hat", icon: "🎺" },
+                ] as { id: BeatFreqBand; label: string; desc: string; icon: string }[]).map((band) => (
+                  <button
+                    key={band.id}
+                    className={`flex flex-col items-center p-2 rounded-lg border transition-all cursor-pointer ${
+                      renderSettings.beatEffect.freqBand === band.id
+                        ? "border-[var(--color-accent)] bg-[var(--color-accent-dim)] text-[var(--color-accent-light)] font-semibold"
+                        : "border-[var(--color-border)] bg-[var(--color-bg)] text-[var(--color-text-muted)] hover:border-[var(--color-border-hover)]"
+                    }`}
+                    onClick={() => updateBeatEffect({ freqBand: band.id, enabled: true })}
+                  >
+                    <span className="text-xs">{band.icon}</span>
+                    <span className="text-[9px] font-medium mt-0.5">{band.label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
             {/* Effect Toggles */}
             <div>
-              <span className="text-[10px] font-medium text-[var(--color-text-muted)] uppercase tracking-wide">Effects</span>
-              <div className="grid grid-cols-3 gap-2 mt-1.5">
+              <span className="text-[10px] font-medium text-[var(--color-text-muted)] uppercase tracking-wide block mb-1.5">
+                Visual Layers
+              </span>
+              <div className="grid grid-cols-4 gap-1.5">
                 {([
-                  { key: "zoom", label: "Zoom", icon: "🔍" },
-                  { key: "flash", label: "Flash", icon: "💡" },
-                  { key: "shake", label: "Shake", icon: "📳" },
+                  { key: "zoom", label: "Zoom Punch", icon: "🔍" },
+                  { key: "flash", label: "Vignette Flash", icon: "💡" },
+                  { key: "shake", label: "3D Tilt Shake", icon: "📳" },
+                  { key: "rgbSplit", label: "RGB Glitch", icon: "🎨" },
                 ] as const).map((fx) => (
                   <button
                     key={fx.key}
-                    className={`flex flex-col items-center p-2 rounded-lg border transition-all ${
+                    className={`flex flex-col items-center p-2 rounded-lg border transition-all cursor-pointer ${
                       renderSettings.beatEffect[fx.key]
-                        ? "border-[var(--color-accent)] bg-[var(--color-accent-dim)] text-[var(--color-accent-light)]"
+                        ? "border-[var(--color-accent)] bg-[var(--color-accent-dim)] text-[var(--color-accent-light)] font-semibold"
                         : "border-[var(--color-border)] bg-[var(--color-bg)] text-[var(--color-text-muted)] hover:border-[var(--color-border-hover)]"
                     }`}
                     onClick={() => {
@@ -566,8 +639,8 @@ export function RenderSettings() {
                       updateBeatEffect({ [fx.key]: newVal, enabled: true });
                     }}
                   >
-                    <span className="text-sm">{fx.icon}</span>
-                    <span className="text-[9px] font-medium mt-0.5">{fx.label}</span>
+                    <span className="text-xs">{fx.icon}</span>
+                    <span className="text-[9px] font-medium mt-0.5 text-center leading-tight">{fx.label}</span>
                   </button>
                 ))}
               </div>
