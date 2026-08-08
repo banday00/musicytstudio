@@ -47,8 +47,13 @@ export function normalizeVisualSeed(
   return `visual-${(hash >>> 0).toString(16).padStart(8, "0")}`;
 }
 
-export function resolutionSize(resolution: string): { width: number; height: number } {
-  if (resolution === "720p") return { width: 1280, height: 720 };
-  if (resolution.toLowerCase() === "4k") return { width: 3840, height: 2160 };
+export function normalizeRenderResolution(value: unknown): "720p" | "1080p" {
+  return value === "720p" ? "720p" : "1080p";
+}
+
+export function resolutionSize(resolution: unknown): { width: number; height: number } {
+  if (normalizeRenderResolution(resolution) === "720p") {
+    return { width: 1280, height: 720 };
+  }
   return { width: 1920, height: 1080 };
 }

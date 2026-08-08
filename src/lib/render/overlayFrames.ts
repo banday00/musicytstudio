@@ -38,6 +38,108 @@ export interface OverlayFrameProvider {
   close(): Promise<void>;
 }
 
+export interface SequentialOverlaySampleSource {
+  samplesAtTimestamps(timestamps: number[]): AsyncIterable<VideoSample | null>;
+  close(): Promise<void>;
+}
+
+export type SequentialOverlaySampleSourceFactory = (
+  path: string,
+  resolvedUrl: string,
+) => Promise<SequentialOverlaySampleSource>;
+
+async function createMediaBunnySequentialSource(
+  path: string,
+  resolvedUrl: string,
+): Promise<SequentialOverlaySampleSource> {
+  const input = new Input({ formats: ALL_FORMATS, source: new UrlSource(resolvedUrl) });
+  const track = await input.getPrimaryVideoTrack();
+  if (!track) {
+    input.dispose();
+    throw new Error(`File tidak memiliki track video: ${path}`);
+  }
+  const sink = new VideoSampleSink(track, { hardwareAcceleration: "no-preference" });
+  return {
+    samplesAtTimestamps: (timestamps) => sink.samplesAtTimestamps(timestamps),
+    close: async () => input.dispose(),
+  };
+}
+
+export class MediaBunnySequentialOverlayFrameProvider {
+  private activeSource: SequentialOverlaySampleSource | null = null;
+  private closed = false;
+
+  constructor(
+    private readonly segments: OverlaySegment[],
+    private readonly resolveUrl: (path: string) => string,
+    private readonly createSource: SequentialOverlaySampleSourceFactory = createMediaBunnySequentialSource,
+  ) {}
+
+  async *framesAtCompositionTimestamps(
+    timestamps: Iterable<number>,
+  ): AsyncGenerator<OverlayDrawableFrame | null> {
+    const requests = Array.from(timestamps, (compositionTime) => ({
+      compositionTime,
+      located: locateOverlayFrame(this.segments, compositionTime),
+    }));
+
+    let index = 0;
+    while (index < requests.length && !this.closed) {
+      const current = requests[index];
+      if (!current.located) {
+        yield null;
+        index += 1;
+        continue;
+      }
+
+      const segmentIndex = current.located.segmentIndex;
+      const sourceTimes: number[] = [];
+      let groupEnd = index;
+      while (
+        groupEnd < requests.length
+        && requests[groupEnd].located?.segmentIndex === segmentIndex
+      ) {
+        sourceTimes.push(requests[groupEnd].located!.sourceTime);
+        groupEnd += 1;
+      }
+
+      const source = await this.createSource(
+        current.located.path,
+        this.resolveUrl(current.located.path),
+      );
+      this.activeSource = source;
+      let yielded = 0;
+      try {
+        for await (const sample of source.samplesAtTimestamps(sourceTimes)) {
+          if (this.closed) {
+            sample?.close();
+            break;
+          }
+          yielded += 1;
+          yield sample ? adaptVideoSample(sample) : null;
+        }
+        while (!this.closed && yielded < sourceTimes.length) {
+          yielded += 1;
+          yield null;
+        }
+      } finally {
+        if (this.activeSource === source) {
+          this.activeSource = null;
+          await source.close();
+        }
+      }
+      index = groupEnd;
+    }
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    const source = this.activeSource;
+    this.activeSource = null;
+    await source?.close();
+  }
+}
+
 export async function buildOverlaySegments(
   paths: string[],
   compositionDuration: number,

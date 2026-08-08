@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   frameToSeconds,
   locatePlaylistTime,
+  normalizeRenderResolution,
   normalizeVisualSeed,
+  resolutionSize,
   secondsToFrame,
 } from "../timeline";
 
@@ -24,5 +26,13 @@ describe("render timeline", () => {
     expect(normalizeVisualSeed(undefined, "project-a")).toBe(
       normalizeVisualSeed(undefined, "project-a"),
     );
+  });
+
+  it("normalizes legacy and unknown resolutions to 1080p", () => {
+    expect(normalizeRenderResolution("720p")).toBe("720p");
+    expect(normalizeRenderResolution("1080p")).toBe("1080p");
+    expect(normalizeRenderResolution("4k")).toBe("1080p");
+    expect(normalizeRenderResolution(undefined)).toBe("1080p");
+    expect(resolutionSize("4k")).toEqual({ width: 1920, height: 1080 });
   });
 });

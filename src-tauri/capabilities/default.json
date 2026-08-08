@@ -30,6 +30,10 @@
     "fs:scope-document-recursive",
     "fs:scope-download-recursive",
     "fs:scope-desktop-recursive",
+    {
+      "identifier": "fs:scope",
+      "allow": [{ "path": "$TEMP/music-content-tool/*" }]
+    },
     "shell:default",
     "shell:allow-spawn",
     "shell:allow-stdin-write",

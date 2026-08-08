@@ -1,4 +1,5 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
+import { open, type FileHandle } from "@tauri-apps/plugin-fs";
 import {
   CanvasSource,
   Mp4OutputFormat,
@@ -12,14 +13,18 @@ import {
   muxRenderOutput,
   prepareRenderAudio,
 } from "../tauri";
-import { buildAudioFeatureTimeline, mixAudioBufferToMono } from "./audioFeatures";
+import { mixAudioBufferToMono } from "./audioFeatures";
+import { getCachedAudioFeatureTimeline } from "./audioFeatureTimeline";
 import { createMediaBunnyStreamTarget } from "./mediaBunnySink";
 import {
-  MediaBunnyOverlayFrameProvider,
+  MediaBunnySequentialOverlayFrameProvider,
   buildOverlaySegments,
 } from "./overlayFrames";
 import type { AudioFrameFeatures, RenderSnapshot } from "./types";
 import { renderFrame, type RenderAsset } from "./visualRenderer";
+import { canRunRenderWorker, runRenderWorker } from "./renderWorkerClient";
+import { buildRenderDiagnostics } from "./renderProfiler";
+import type { RenderDiagnostics } from "../../types";
 
 export type ExportPhase = "analysis" | "video" | "audio" | "mux";
 
@@ -29,6 +34,7 @@ export interface ExportProgress {
   completedFrames?: number;
   totalFrames?: number;
   message: string;
+  diagnostics?: RenderDiagnostics;
 }
 
 export interface ExportProjectVideoOptions {
@@ -49,7 +55,9 @@ function assertNotCancelled(signal?: AbortSignal): void {
   if (signal?.aborted) throw new DOMException("Render dibatalkan", "AbortError");
 }
 
-async function loadRenderAsset(path: string | null): Promise<(RenderAsset & { close(): void }) | null> {
+type LoadedRenderAsset = RenderAsset & { source: ImageBitmap; close(): void };
+
+async function loadRenderAsset(path: string | null): Promise<LoadedRenderAsset | null> {
   if (!path) return null;
   const response = await fetch(convertFileSrc(path));
   if (!response.ok) throw new Error(`Gagal membaca aset gambar: ${path}`);
@@ -79,8 +87,9 @@ export async function exportProjectVideo(
   };
   const { signal, onProgress } = options;
   let output: Output | null = null;
-  let overlayProvider: MediaBunnyOverlayFrameProvider | null = null;
-  const assets: Array<(RenderAsset & { close(): void }) | null> = [];
+  let encodedVideoFile: FileHandle | null = null;
+  let overlayProvider: MediaBunnySequentialOverlayFrameProvider | null = null;
+  const assets: Array<LoadedRenderAsset | null> = [];
   let audioContext: AudioContext | null = null;
 
   try {
@@ -99,10 +108,12 @@ export async function exportProjectVideo(
       throw new Error(`Encoder H.264 WebCodecs tidak mendukung ${snapshot.width}x${snapshot.height}.`);
     }
 
-    await initEncodedVideo(snapshot.jobId);
-    onProgress?.({ phase: "analysis", progress: 1, message: "Menganalisis audio untuk visual deterministik..." });
+    const encodedVideoPath = await initEncodedVideo(snapshot.jobId);
+    encodedVideoFile = await open(encodedVideoPath, { write: true, truncate: false });
+    const analysisStartedAt = performance.now();
+    onProgress?.({ phase: "analysis", progress: 1, message: "Menganalisis audio di worker..." });
     audioContext = new AudioContext();
-    const features = await buildAudioFeatureTimeline(
+    const features = await getCachedAudioFeatureTimeline(
       snapshot.tracks,
       snapshot.fps,
       async (path) => {
@@ -120,6 +131,7 @@ export async function exportProjectVideo(
     );
     await audioContext.close();
     audioContext = null;
+    const analysisMs = performance.now() - analysisStartedAt;
     assertNotCancelled(signal);
 
     if (snapshot.overlaySegments.length === 0 && snapshot.settings.overlayVideos.length > 0) {
@@ -129,8 +141,6 @@ export async function exportProjectVideo(
         convertFileSrc,
       );
     }
-    overlayProvider = new MediaBunnyOverlayFrameProvider(snapshot.overlaySegments, convertFileSrc);
-
     const [background, overlayGraphic, centerLogo] = await Promise.all([
       loadRenderAsset(snapshot.settings.backgroundImage),
       loadRenderAsset(snapshot.settings.overlayImage),
@@ -138,60 +148,132 @@ export async function exportProjectVideo(
     ]);
     assets.push(background, overlayGraphic, centerLogo);
 
-    const canvas = typeof OffscreenCanvas !== "undefined"
-      ? new OffscreenCanvas(snapshot.width, snapshot.height)
-      : Object.assign(document.createElement("canvas"), { width: snapshot.width, height: snapshot.height });
-    const ctx = canvas.getContext("2d", { alpha: false });
-    if (!ctx || !("fillRect" in ctx)) throw new Error("Canvas 2D tidak tersedia untuk export.");
-
-    const target = createMediaBunnyStreamTarget(snapshot.jobId);
-    output = new Output({ format: new Mp4OutputFormat({ fastStart: false }), target });
-    const source = new CanvasSource(canvas, {
-      codec: "avc",
-      bitrate,
-      keyFrameInterval: 2,
-      hardwareAcceleration: "no-preference",
-      latencyMode: "quality",
-    });
-    output.addVideoTrack(source, { frameRate: snapshot.fps });
-    await output.start();
-
-    const totalFrames = Math.max(1, Math.ceil(snapshot.duration * snapshot.fps));
-    const frameDuration = 1 / snapshot.fps;
-    const startedAt = performance.now();
-    for (let frameIndex = 0; frameIndex < totalFrames; frameIndex += 1) {
-      assertNotCancelled(signal);
-      const compositionTime = frameIndex * frameDuration;
-      const overlayFrame = await overlayProvider.getFrame(compositionTime);
-      try {
-        renderFrame({
-          ctx,
-          snapshot,
-          frameIndex,
-          features: features[frameIndex] ?? EMPTY_FEATURES,
-          background,
-          overlayGraphic,
-          centerLogo,
-          overlayVideoFrame: overlayFrame,
-        });
-        await source.add(compositionTime, frameDuration);
-      } finally {
-        overlayFrame?.close();
-      }
-      if (frameIndex % Math.max(1, Math.round(snapshot.fps / 4)) === 0 || frameIndex + 1 === totalFrames) {
-        const elapsed = Math.max(0.001, (performance.now() - startedAt) / 1000);
-        const encodeFps = (frameIndex + 1) / elapsed;
-        onProgress?.({
-          phase: "video",
-          progress: 10 + ((frameIndex + 1) / totalFrames) * 75,
-          completedFrames: frameIndex + 1,
+    if (canRunRenderWorker()) {
+      const overlayUrls = Object.fromEntries(
+        snapshot.overlaySegments.map(({ path }) => [path, convertFileSrc(path)]),
+      );
+      const telemetry = await runRenderWorker({
+        snapshot,
+        bitrate,
+        features,
+        file: encodedVideoFile,
+        assets: {
+          background: background
+            ? { bitmap: background.source, width: background.width, height: background.height }
+            : null,
+          overlayGraphic: overlayGraphic
+            ? { bitmap: overlayGraphic.source, width: overlayGraphic.width, height: overlayGraphic.height }
+            : null,
+          centerLogo: centerLogo
+            ? { bitmap: centerLogo.source, width: centerLogo.width, height: centerLogo.height }
+            : null,
+        },
+        overlayUrls,
+        signal,
+        onProgress: (
+          completedFrames,
           totalFrames,
-          message: `Render frame ${frameIndex + 1}/${totalFrames} (${encodeFps.toFixed(1)} fps)`,
-        });
+          encodeFps,
+          elapsedRenderMs,
+          acceleration,
+          workerTelemetry,
+        ) => {
+          const diagnostics = buildRenderDiagnostics({
+            completedFrames,
+            totalFrames,
+            elapsedMs: elapsedRenderMs,
+            telemetry: workerTelemetry,
+          });
+          onProgress?.({
+            phase: "video",
+            progress: 10 + (completedFrames / totalFrames) * 75,
+            completedFrames,
+            totalFrames,
+            message: `Render worker ${completedFrames}/${totalFrames} `
+              + `(${encodeFps.toFixed(1)} fps, hardware requested: ${acceleration})`,
+            diagnostics,
+          });
+        },
+      });
+      onProgress?.({
+        phase: "video",
+        progress: 85,
+        message: `Video selesai: analisis ${(analysisMs / 1000).toFixed(1)}s, `
+          + `draw ${(telemetry.canvasDrawMs / 1000).toFixed(1)}s, `
+          + `encode ${(telemetry.encodeWaitMs / 1000).toFixed(1)}s, `
+          + `write ${(telemetry.writerWaitMs / 1000).toFixed(1)}s`,
+      });
+    } else {
+      overlayProvider = new MediaBunnySequentialOverlayFrameProvider(
+        snapshot.overlaySegments,
+        convertFileSrc,
+      );
+      const canvas = typeof OffscreenCanvas !== "undefined"
+        ? new OffscreenCanvas(snapshot.width, snapshot.height)
+        : Object.assign(document.createElement("canvas"), { width: snapshot.width, height: snapshot.height });
+      const ctx = canvas.getContext("2d", { alpha: false });
+      if (!ctx || !("fillRect" in ctx)) throw new Error("Canvas 2D tidak tersedia untuk export.");
+
+      const target = createMediaBunnyStreamTarget(encodedVideoFile);
+      output = new Output({ format: new Mp4OutputFormat({ fastStart: false }), target });
+      const source = new CanvasSource(canvas, {
+        codec: "avc",
+        bitrate,
+        keyFrameInterval: 2,
+        hardwareAcceleration: "no-preference",
+        latencyMode: "quality",
+      });
+      output.addVideoTrack(source, { frameRate: snapshot.fps });
+      await output.start();
+
+      const totalFrames = Math.max(1, Math.ceil(snapshot.duration * snapshot.fps));
+      const frameDuration = 1 / snapshot.fps;
+      const startedAt = performance.now();
+      const compositionTimes = Array.from(
+        { length: totalFrames },
+        (_, frameIndex) => frameIndex * frameDuration,
+      );
+      const overlayFrames = overlayProvider.framesAtCompositionTimestamps(compositionTimes);
+      try {
+        for (let frameIndex = 0; frameIndex < totalFrames; frameIndex += 1) {
+          assertNotCancelled(signal);
+          const compositionTime = frameIndex * frameDuration;
+          const overlayFrame = (await overlayFrames.next()).value ?? null;
+          try {
+            renderFrame({
+              ctx,
+              snapshot,
+              frameIndex,
+              features: features[frameIndex] ?? EMPTY_FEATURES,
+              background,
+              overlayGraphic,
+              centerLogo,
+              overlayVideoFrame: overlayFrame,
+            });
+            await source.add(compositionTime, frameDuration);
+          } finally {
+            overlayFrame?.close();
+          }
+          if (frameIndex % Math.max(1, Math.round(snapshot.fps / 4)) === 0 || frameIndex + 1 === totalFrames) {
+            const elapsed = Math.max(0.001, (performance.now() - startedAt) / 1000);
+            const encodeFps = (frameIndex + 1) / elapsed;
+            onProgress?.({
+              phase: "video",
+              progress: 10 + ((frameIndex + 1) / totalFrames) * 75,
+              completedFrames: frameIndex + 1,
+              totalFrames,
+              message: `Render fallback ${frameIndex + 1}/${totalFrames} (${encodeFps.toFixed(1)} fps)`,
+            });
+          }
+        }
+      } finally {
+        await overlayFrames.return(undefined);
       }
+      await output.finalize();
+      output = null;
     }
-    await output.finalize();
-    output = null;
+    await encodedVideoFile.close();
+    encodedVideoFile = null;
     await finishEncodedVideo(snapshot.jobId);
 
     onProgress?.({ phase: "audio", progress: 88, message: "Menyiapkan audio AAC..." });
@@ -217,11 +299,16 @@ export async function exportProjectVideo(
     if (output && output.state !== "finalized" && output.state !== "canceled") {
       await output.cancel().catch(() => {});
     }
+    await encodedVideoFile?.close().catch(() => {});
+    encodedVideoFile = null;
     await abortEncodedVideo(snapshot.jobId).catch(() => {});
     throw error;
   } finally {
     await overlayProvider?.close().catch(() => {});
-    for (const asset of assets) asset?.close();
+    for (const asset of assets) {
+      try { asset?.close(); } catch { /* transferred ImageBitmap */ }
+    }
     if (audioContext && audioContext.state !== "closed") await audioContext.close().catch(() => {});
+    await encodedVideoFile?.close().catch(() => {});
   }
 }
