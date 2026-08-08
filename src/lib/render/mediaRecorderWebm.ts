@@ -31,6 +31,12 @@ export function webmVideoBitrate(
   return Math.round(baseline * safeFps / 30);
 }
 
+export function normalizeWebmFps(value: unknown): number {
+  const fps = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(fps) || fps <= 0) return 30;
+  return Math.min(60, Math.max(1, fps));
+}
+
 export interface StartableRecorder {
   addEventListener(
     type: "start",

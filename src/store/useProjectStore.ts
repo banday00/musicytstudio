@@ -13,7 +13,10 @@ import {
   normalizeRenderResolution,
   normalizeVisualSeed,
 } from "../lib/render/timeline";
-import { normalizeWebmFilename } from "../lib/render/mediaRecorderWebm";
+import {
+  normalizeWebmFilename,
+  normalizeWebmFps,
+} from "../lib/render/mediaRecorderWebm";
 import {
   EQ_PRESETS,
   BEAT_EFFECT_PRESETS,
@@ -379,6 +382,7 @@ export const useProjectStore = create<ProjectStore>((set) => ({
     mergedSettings.resolution = normalizeRenderResolution(data.renderSettings.resolution);
     mergedSettings.encoder = "mediarecorder";
     mergedSettings.outputFilename = normalizeWebmFilename(mergedSettings.outputFilename);
+    mergedSettings.fps = normalizeWebmFps(mergedSettings.fps);
     mergedSettings.beatEffect = {
       ...DEFAULT_BEAT_EFFECT,
       ...(mergedSettings.beatEffect || {}),

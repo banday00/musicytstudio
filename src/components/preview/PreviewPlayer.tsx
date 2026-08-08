@@ -29,10 +29,27 @@ import {
   SerializedChunkWriter,
   WEBM_AUDIO_BITRATE,
   normalizeWebmFilename,
+  normalizeWebmFps,
   selectWebmMimeType,
   startRecorderThenPlayback,
   webmVideoBitrate,
 } from "../../lib/render/mediaRecorderWebm";
+
+async function loadCanvasImage(path: string): Promise<HTMLImageElement> {
+  const response = await fetch(convertFileSrc(path));
+  if (!response.ok) throw new Error(`Gagal membaca image asset: ${path}`);
+  const objectUrl = URL.createObjectURL(await response.blob());
+  try {
+    return await new Promise<HTMLImageElement>((resolve, reject) => {
+      const image = new Image();
+      image.onload = () => resolve(image);
+      image.onerror = () => reject(new Error(`Gagal decode image asset: ${path}`));
+      image.src = objectUrl;
+    });
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
 
 export function PreviewPlayer() {
   const {
@@ -179,72 +196,57 @@ export function PreviewPlayer() {
 
   // Load background image
   useEffect(() => {
+    let cancelled = false;
     if (backgroundImage) {
-      const img = new Image();
-      const readiness = new Promise<void>((resolve, reject) => {
-        img.onload = () => {
-          bgImageRef.current = img;
-          resolve();
-        };
-        img.onerror = () => {
-          bgImageRef.current = null;
-          reject(new Error(`Gagal memuat background: ${backgroundImage}`));
-        };
+      const readiness = loadCanvasImage(backgroundImage).then((img) => {
+        if (!cancelled) bgImageRef.current = img;
       });
-      img.src = convertFileSrc(backgroundImage);
       backgroundReadyRef.current = readiness;
       void readiness.catch(() => {});
     } else {
       bgImageRef.current = null;
       backgroundReadyRef.current = Promise.resolve();
     }
+    return () => {
+      cancelled = true;
+    };
   }, [backgroundImage]);
 
   // Load overlay graphic / text PNG image
   useEffect(() => {
+    let cancelled = false;
     const ovlImgPath = renderSettings.overlayImage;
     if (ovlImgPath) {
-      const img = new Image();
-      const readiness = new Promise<void>((resolve, reject) => {
-        img.onload = () => {
-          overlayGraphicRef.current = img;
-          resolve();
-        };
-        img.onerror = () => {
-          overlayGraphicRef.current = null;
-          reject(new Error(`Gagal memuat overlay image: ${ovlImgPath}`));
-        };
+      const readiness = loadCanvasImage(ovlImgPath).then((img) => {
+        if (!cancelled) overlayGraphicRef.current = img;
       });
-      img.src = convertFileSrc(ovlImgPath);
       overlayGraphicReadyRef.current = readiness;
       void readiness.catch(() => {});
     } else {
       overlayGraphicRef.current = null;
       overlayGraphicReadyRef.current = Promise.resolve();
     }
+    return () => {
+      cancelled = true;
+    };
   }, [renderSettings.overlayImage]);
 
   // Load center logo image
   useEffect(() => {
+    let cancelled = false;
     if (centerLogo) {
-      const img = new Image();
-      const readiness = new Promise<void>((resolve, reject) => {
-        img.onload = () => {
-          logoImageRef.current = img;
-          resolve();
-        };
-        img.onerror = () => {
-          logoImageRef.current = null;
-          reject(new Error(`Gagal memuat center logo: ${centerLogo}`));
-        };
+      const readiness = loadCanvasImage(centerLogo).then((img) => {
+        if (!cancelled) logoImageRef.current = img;
       });
-      img.src = convertFileSrc(centerLogo);
       logoReadyRef.current = readiness;
       void readiness.catch(() => {});
     } else {
       logoImageRef.current = null;
       logoReadyRef.current = Promise.resolve();
     }
+    return () => {
+      cancelled = true;
+    };
   }, [centerLogo]);
 
   // Synchronize track index and safety bounds when tracks list changes (e.g. project load/reset/track deleted)
@@ -536,7 +538,34 @@ export function PreviewPlayer() {
 
         const canvas = canvasRef.current;
         if (!canvas) throw new Error("Canvas preview tidak tersedia.");
-        const canvasStream = canvas.captureStream(renderSettings.fps);
+        if (canvas.width <= 0 || canvas.height <= 0) {
+          throw new Error(`Ukuran canvas tidak valid: ${canvas.width}x${canvas.height}.`);
+        }
+        try {
+          const canvasContext = canvas.getContext("2d");
+          if (!canvasContext) throw new Error("2D context canvas tidak tersedia.");
+          canvasContext.getImageData(0, 0, 1, 1);
+        } catch (error) {
+          throw new Error(
+            "Canvas tidak origin-clean; asset visual masih dimuat sebagai cross-origin. "
+            + `Detail: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+        const captureFps = normalizeWebmFps(renderSettings.fps);
+        let canvasStream: MediaStream;
+        try {
+          canvasStream = canvas.captureStream(captureFps);
+        } catch (captureError) {
+          console.warn("[REC] captureStream(fps) gagal, mencoba tanpa FPS:", captureError);
+          try {
+            canvasStream = canvas.captureStream();
+          } catch (fallbackError) {
+            throw new Error(
+              "Canvas capture gagal. Pastikan canvas origin-clean dan WebView mendukung captureStream. "
+              + `Detail: ${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`,
+            );
+          }
+        }
         combinedStream = new MediaStream([
           ...canvasStream.getVideoTracks(),
           ...captureDestination.stream.getAudioTracks(),
@@ -551,7 +580,7 @@ export function PreviewPlayer() {
           mimeType,
           videoBitsPerSecond: webmVideoBitrate(
             renderSettings.resolution,
-            renderSettings.fps,
+            captureFps,
           ),
           audioBitsPerSecond: WEBM_AUDIO_BITRATE,
         });
@@ -752,7 +781,7 @@ export function PreviewPlayer() {
 
     let startTime = performance.now();
     let lastRenderedAt = Number.NEGATIVE_INFINITY;
-    const frameIntervalMs = 1000 / Math.max(1, renderSettings.fps);
+    const frameIntervalMs = 1000 / normalizeWebmFps(renderSettings.fps);
 
     const render = (timestamp: number) => {
       if (timestamp - lastRenderedAt < frameIntervalMs - 0.5) {

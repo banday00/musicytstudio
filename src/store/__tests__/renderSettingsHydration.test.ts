@@ -14,6 +14,7 @@ describe("render settings hydration", () => {
         resolution: "4k",
         encoder: "webcodecs",
         outputFilename: "legacy.mp4",
+        fps: Number.NaN,
       } as unknown as Partial<RenderSettings>,
       eqBands: {},
       backgroundImage: null,
@@ -23,5 +24,6 @@ describe("render settings hydration", () => {
     expect(settings.resolution).toBe("1080p");
     expect(settings.encoder).toBe("mediarecorder");
     expect(settings.outputFilename).toBe("legacy.webm");
+    expect(settings.fps).toBe(30);
   });
 });

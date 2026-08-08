@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   SerializedChunkWriter,
   normalizeWebmFilename,
+  normalizeWebmFps,
   selectWebmMimeType,
   startRecorderThenPlayback,
   webmVideoBitrate,
@@ -31,6 +32,13 @@ describe("MediaRecorder WebM helpers", () => {
     expect(webmVideoBitrate("720p", 30)).toBe(6_000_000);
     expect(webmVideoBitrate("1080p", 30)).toBe(12_000_000);
     expect(webmVideoBitrate("1080p", 60)).toBe(24_000_000);
+  });
+
+  it("normalizes invalid persisted FPS before canvas capture", () => {
+    expect(normalizeWebmFps(undefined)).toBe(30);
+    expect(normalizeWebmFps(Number.NaN)).toBe(30);
+    expect(normalizeWebmFps(0)).toBe(30);
+    expect(normalizeWebmFps(120)).toBe(60);
   });
 
   it("starts playback only after MediaRecorder emits start", async () => {
