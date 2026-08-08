@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { useProjectStore } from "../../store/useProjectStore";
-import { cancelRender } from "../../lib/tauri";
+import { cancelProjectExport } from "../../lib/render/activeExports";
 import { formatEta } from "../../types";
 import clsx from "clsx";
 
@@ -21,7 +21,7 @@ export function RenderQueue() {
 
   const handleCancel = useCallback(async (jobId: string) => {
     try {
-      await cancelRender(jobId);
+      await cancelProjectExport(jobId);
     } catch (err) {
       console.error("Failed to cancel:", err);
     }

@@ -6,7 +6,6 @@ import {
   Monitor,
   Cpu,
   Zap,
-  HardDrive,
   Rocket,
   Activity,
   ZoomIn,
@@ -18,8 +17,9 @@ import {
   X,
 } from "lucide-react";
 import { useProjectStore } from "../../store/useProjectStore";
-import { checkGpuAvailable, startRender } from "../../lib/tauri";
 import type { GpuInfo, RenderJob, BeatEffectPreset, BeatMotionStyle, BeatFreqBand, VisualizerShape, VisualizerPosition, VisualizerColor } from "../../types";
+import { beginProjectExport, finishProjectExport } from "../../lib/render/activeExports";
+import { resolutionSize } from "../../lib/render/timeline";
 
 export function RenderSettings() {
   const {
@@ -30,7 +30,11 @@ export function RenderSettings() {
     backgroundImage,
     overlayVideos,
     addRenderJob,
+    updateJobProgress,
+    startRealtimeRecording,
+    stopRealtimeRecording,
     projectName,
+    visualSeed,
     beatEffectPreset,
     applyBeatPreset,
     updateBeatEffect,
@@ -38,20 +42,8 @@ export function RenderSettings() {
     setCenterLogo,
   } = useProjectStore();
 
-  const [gpuInfo, setGpuInfo] = useState<GpuInfo | null>(null);
   const [isStarting, setIsStarting] = useState(false);
-
-  // Detect GPU on mount
-  useEffect(() => {
-    checkGpuAvailable()
-      .then((info) => {
-        setGpuInfo(info);
-        updateRenderSettings({ encoder: info.recommended });
-      })
-      .catch(() => {
-        setGpuInfo({ nvenc: false, qsv: false, recommended: "libx264" });
-      });
-  }, []);
+  const gpuInfo: GpuInfo = { nvenc: false, qsv: false, recommended: "webcodecs" };
 
   // Auto-generate unix timestamp filename on mount
   useEffect(() => {
@@ -76,17 +68,21 @@ export function RenderSettings() {
   }, [updateRenderSettings]);
 
   const handleAddToQueue = useCallback(async () => {
+    console.log("[RENDER] handleAddToQueue called. tracks:", tracks.length, "outputFolder:", renderSettings.outputFolder);
     if (tracks.length === 0) return;
     if (!renderSettings.outputFolder) return;
 
     setIsStarting(true);
+    let startedJobId: string | null = null;
     try {
       const jobId = `job-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      startedJobId = jobId;
       const filename =
         renderSettings.outputFilename ||
         `${projectName.replace(/[^a-zA-Z0-9]/g, "_")}.mp4`;
 
       const totalDuration = tracks.reduce((acc, t) => acc + t.duration, 0);
+      console.log("[RENDER] Creating job:", jobId, "totalDuration:", totalDuration, "s");
 
       // Create job entry in store
       const job: RenderJob = {
@@ -102,65 +98,85 @@ export function RenderSettings() {
         outputFolder: renderSettings.outputFolder,
       };
       addRenderJob(job);
-
-      // Start render
-      await startRender({
+      updateRenderSettings({ encoder: "webcodecs" });
+      startRealtimeRecording(jobId);
+      updateJobProgress(jobId, {
+        job_id: jobId,
+        progress: 1,
+        status: "rendering",
+        eta_seconds: 0,
+        current_time_ms: 0,
+        total_duration_ms: totalDuration * 1000,
+        message: "Menyiapkan renderer Canvas deterministik...",
+      });
+      const { width, height } = resolutionSize(renderSettings.resolution);
+      const signal = beginProjectExport(jobId);
+      const snapshot = {
         jobId,
-        tracks: tracks.map((t) => ({
-          id: t.id,
-          title: t.title,
-          path: t.path,
-          duration: t.duration,
-        })),
+        visualSeed,
+        width,
+        height,
+        fps: renderSettings.fps,
+        duration: totalDuration,
+        tracks: tracks.map((track) => ({ ...track })),
         settings: {
-          resolution: renderSettings.resolution,
-          encoder: renderSettings.encoder,
-          output_folder: renderSettings.outputFolder,
-          output_filename: filename,
-          background_image: backgroundImage,
-          center_logo: centerLogo,
-          overlay_video: overlayVideos.length > 0 ? overlayVideos : null,
-          overlay_effect: renderSettings.overlayEffect,
-          overlay_effect_settings: {
-            type: renderSettings.overlayEffectSettings.type,
-            count: renderSettings.overlayEffectSettings.count,
-            speed: renderSettings.overlayEffectSettings.speed,
-            size: renderSettings.overlayEffectSettings.size,
-            opacity: renderSettings.overlayEffectSettings.opacity,
-            color: renderSettings.overlayEffectSettings.color,
-            react_to_beat: renderSettings.overlayEffectSettings.reactToBeat,
-          },
-          eq_bands: eqBands,
-          fast_mode: renderSettings.fastMode && renderSettings.visualizer === "none",
-          fps: renderSettings.fps,
-          visualizer: renderSettings.visualizer,
-          visualizer_position: renderSettings.visualizerPosition,
-          visualizer_custom_x: renderSettings.visualizerCustomX,
-          visualizer_custom_y: renderSettings.visualizerCustomY,
-          visualizer_size: renderSettings.visualizerSize,
-          visualizer_color: renderSettings.visualizerColor,
-          ken_burns: renderSettings.kenBurns,
-          progress_bar: renderSettings.progressBar,
-          beat_effect: renderSettings.beatEffect.enabled ? {
-            enabled: true,
-            motion_style: renderSettings.beatEffect.motionStyle,
-            freq_band: renderSettings.beatEffect.freqBand,
-            rgb_split: renderSettings.beatEffect.rgbSplit,
-            zoom: renderSettings.beatEffect.zoom,
-            flash: renderSettings.beatEffect.flash,
-            shake: renderSettings.beatEffect.shake,
-            sensitivity: renderSettings.beatEffect.sensitivity,
-            intensity: renderSettings.beatEffect.intensity,
-            decay: renderSettings.beatEffect.decay,
-          } : null,
+          ...renderSettings,
+          encoder: "webcodecs",
+          outputFilename: filename,
+          backgroundImage,
+          centerLogo,
+          overlayVideos: [...overlayVideos],
+          eqBands: { ...eqBands },
         },
+        overlaySegments: [],
+      };
+      const { exportProjectVideo } = await import("../../lib/render/exportProjectVideo");
+      await exportProjectVideo(snapshot, {
+        signal,
+        onProgress: (progress) => updateJobProgress(jobId, {
+          job_id: jobId,
+          progress: progress.progress,
+          status: "rendering",
+          eta_seconds: 0,
+          current_time_ms: progress.completedFrames
+            ? (progress.completedFrames / renderSettings.fps) * 1000
+            : 0,
+          total_duration_ms: totalDuration * 1000,
+          message: progress.message,
+          stage: progress.phase === "analysis" || progress.phase === "video" ? 1 : 2,
+        }),
+      });
+      updateJobProgress(jobId, {
+        job_id: jobId,
+        progress: 100,
+        status: "done",
+        eta_seconds: 0,
+        current_time_ms: totalDuration * 1000,
+        total_duration_ms: totalDuration * 1000,
+        message: "MP4 H.264 + AAC selesai dan sudah divalidasi.",
+        stage: 2,
       });
     } catch (err) {
-      console.error("Failed to start render:", err);
+      console.error("[RENDER] Failed to start render:", err);
+      const message = err instanceof Error ? err.message : String(err);
+      const cancelled = err instanceof DOMException && err.name === "AbortError";
+      if (startedJobId) {
+        updateJobProgress(startedJobId, {
+          job_id: startedJobId,
+          progress: 0,
+          status: cancelled ? "cancelled" : "error",
+          eta_seconds: 0,
+          current_time_ms: 0,
+          total_duration_ms: tracks.reduce((sum, track) => sum + track.duration, 0) * 1000,
+          message: cancelled ? "Render dibatalkan." : message,
+        });
+      }
     } finally {
+      if (startedJobId) finishProjectExport(startedJobId);
+      stopRealtimeRecording();
       setIsStarting(false);
     }
-  }, [tracks, renderSettings, eqBands, backgroundImage, overlayVideos, projectName, addRenderJob]);
+  }, [tracks, renderSettings, eqBands, backgroundImage, centerLogo, overlayVideos, projectName, visualSeed, addRenderJob, startRealtimeRecording, stopRealtimeRecording, updateJobProgress]);
 
   const resolutions = [
     { value: "720p", label: "720p HD", detail: "1280×720" },
@@ -172,6 +188,7 @@ export function RenderSettings() {
     switch (enc) {
       case "h264_nvenc": return "NVIDIA NVENC";
       case "h264_qsv": return "Intel QuickSync";
+      case "webcodecs": return "WebCodecs H.264 (Auto)";
       case "libx264": return "CPU (libx264)";
       default: return enc;
     }
@@ -229,16 +246,18 @@ export function RenderSettings() {
             )}
             {!gpuInfo.nvenc && !gpuInfo.qsv && (
               <span className="status-badge status-waiting flex items-center gap-1">
-                <HardDrive size={9} /> CPU Only
+                <Zap size={9} /> WebCodecs Auto
               </span>
             )}
           </div>
         )}
         <select
           className="select mt-1"
-          value={renderSettings.encoder}
-          onChange={(e) => updateRenderSettings({ encoder: e.target.value })}
+          value="webcodecs"
+          onChange={() => {}}
+          disabled
         >
+          <option value="webcodecs">H.264 WebCodecs (MediaBunny)</option>
           <option value="libx264">CPU — libx264 (Universal)</option>
           {gpuInfo?.nvenc && (
             <option value="h264_nvenc">NVIDIA — h264_nvenc (Fast)</option>

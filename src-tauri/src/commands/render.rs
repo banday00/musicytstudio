@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 #[cfg(target_os = "windows")]
@@ -23,6 +23,11 @@ pub struct RenderSettings {
     pub output_folder: String,
     pub output_filename: String,
     pub background_image: Option<String>,
+    pub overlay_image: Option<String>,
+    pub overlay_image_x: Option<u32>,
+    pub overlay_image_y: Option<u32>,
+    pub overlay_image_scale: Option<u32>,
+    pub overlay_image_opacity: Option<u32>,
     pub overlay_video: Option<Vec<String>>,  // multiple footage videos
     pub overlay_effect: Option<String>,      // "none" | "dust" | "snow" | "rain" | "light_leak" | "sparkles" | "embers" | "bubbles" | "cosmic" | "cyber_rain" | "hearts"
     pub overlay_effect_settings: Option<OverlayEffectConfig>,
@@ -75,18 +80,49 @@ pub struct RenderProgress {
     pub current_time_ms: f64,
     pub total_duration_ms: f64,
     pub message: String,
+    pub stage: Option<u32>,     // 1 = Perekaman Layar, 2 = Penggabungan Video & Audio
 }
+
+use std::io::Write;
 
 pub struct RenderState {
     pub active_processes: Mutex<HashMap<String, u32>>,  // job_id -> PID
+    pub active_stdins: Mutex<HashMap<String, std::process::ChildStdin>>,
+    pub active_children: Mutex<HashMap<String, std::process::Child>>,
+    pub active_webm_files: Mutex<HashMap<String, std::fs::File>>,
+    pub active_encoded_video_files: Mutex<HashMap<String, std::fs::File>>,
+    pub encoded_video_paths: Mutex<HashMap<String, PathBuf>>,
 }
 
 impl RenderState {
     pub fn new() -> Self {
         RenderState {
             active_processes: Mutex::new(HashMap::new()),
+            active_stdins: Mutex::new(HashMap::new()),
+            active_children: Mutex::new(HashMap::new()),
+            active_webm_files: Mutex::new(HashMap::new()),
+            active_encoded_video_files: Mutex::new(HashMap::new()),
+            encoded_video_paths: Mutex::new(HashMap::new()),
         }
     }
+}
+
+fn validate_job_id(job_id: &str) -> Result<(), String> {
+    if job_id.is_empty()
+        || !job_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
+        return Err("Invalid render job ID".to_string());
+    }
+    Ok(())
+}
+
+fn checked_write_end(position: u64, byte_len: usize) -> Result<u64, String> {
+    let byte_len = u64::try_from(byte_len).map_err(|_| "Encoded chunk is too large".to_string())?;
+    position
+        .checked_add(byte_len)
+        .ok_or_else(|| "Encoded-video write position overflow".to_string())
 }
 
 fn get_resolution(res: &str) -> (u32, u32) {
@@ -453,6 +489,7 @@ pub async fn start_render(
             current_time_ms: 0.0,
             total_duration_ms,
             message: "Analyzing beats...".to_string(),
+            stage: None,
         });
 
         match analyze_audio_beats(&concat_file, &job_id) {
@@ -467,6 +504,7 @@ pub async fn start_render(
                     current_time_ms: 0.0,
                     total_duration_ms,
                     message: format!("Found {} beats. Starting render...", detected.len()),
+                    stage: None,
                 });
                 detected
             }
@@ -480,6 +518,7 @@ pub async fn start_render(
                     current_time_ms: 0.0,
                     total_duration_ms,
                     message: format!("Beat analysis failed ({}), rendering without effects...", e),
+                    stage: None,
                 });
                 Vec::new()
             }
@@ -573,6 +612,19 @@ pub async fn start_render(
         }
     }
 
+    // Add overlay graphic PNG image (Text / Watermark / Title) if available
+    let has_overlay_image = settings.overlay_image.as_ref().map_or(false, |p| std::path::Path::new(p).exists());
+    let mut ovl_img_idx = 0;
+    if has_overlay_image {
+        if let Some(ref ovl_path) = settings.overlay_image {
+            args.extend_from_slice(&[
+                "-loop".to_string(), "1".to_string(),
+                "-i".to_string(), ovl_path.clone(),
+            ]);
+            ovl_img_idx = args.iter().filter(|x| *x == "-i").count() - 1;
+        }
+    }
+
     // Build filter complex
     let has_viz = settings.visualizer != "none" && !settings.fast_mode; // visualizer disabled in fast mode
 
@@ -604,6 +656,23 @@ pub async fn start_render(
     };
     let mut current_bg = "[bg_scaled]";
     video_filter.push_str(current_bg);
+
+    if has_overlay_image {
+        let scale_pct = settings.overlay_image_scale.unwrap_or(100) as f64 / 100.0;
+        let opacity_pct = settings.overlay_image_opacity.unwrap_or(100) as f64 / 100.0;
+        let pos_x_pct = settings.overlay_image_x.unwrap_or(50) as f64 / 100.0;
+        let pos_y_pct = settings.overlay_image_y.unwrap_or(50) as f64 / 100.0;
+
+        video_filter.push_str(&format!(
+            ";[{}:v]scale=w='iw*{}':h='ih*{}',format=yuva420p,colorchannelmixer=aa={}[ovl_img_proc];",
+            ovl_img_idx, scale_pct, scale_pct, opacity_pct
+        ));
+        video_filter.push_str(&format!(
+            "{}[ovl_img_proc]overlay=x='(main_w-overlay_w)*{}':y='(main_h-overlay_h)*{}':shortest=1[bg_with_ovl_img]",
+            current_bg, pos_x_pct, pos_y_pct
+        ));
+        current_bg = "[bg_with_ovl_img]";
+    }
 
     if has_overlay {
         // Normalize footage: match output fps + reset timestamps at clip boundaries
@@ -817,6 +886,7 @@ pub async fn start_render(
                         current_time_ms,
                         total_duration_ms,
                         message: format!("Rendering... {:.1}%", progress),
+                        stage: None,
                     });
                 }
             }
@@ -860,6 +930,7 @@ pub async fn start_render(
                     current_time_ms: total_duration_ms,
                     total_duration_ms,
                     message: "Render completed successfully!".to_string(),
+                    stage: None,
                 });
             }
             Ok(status) => {
@@ -886,6 +957,7 @@ pub async fn start_render(
                     current_time_ms: 0.0,
                     total_duration_ms,
                     message: error_context,
+                    stage: None,
                 });
             }
             Err(e) => {
@@ -897,6 +969,7 @@ pub async fn start_render(
                     current_time_ms: 0.0,
                     total_duration_ms,
                     message: format!("FFmpeg error: {}", e),
+                    stage: None,
                 });
             }
         }
@@ -968,4 +1041,695 @@ pub async fn check_gpu_available() -> serde_json::Value {
         "qsv": nvidia.1,
         "recommended": if nvidia.0 { "h264_nvenc" } else if nvidia.1 { "h264_qsv" } else { "libx264" }
     })
+}
+
+// ==========================================
+// 100% 1:1 Canvas Frame Pipe Exporter Commands
+// ==========================================
+
+#[tauri::command]
+pub async fn start_canvas_render(
+    app: AppHandle,
+    job_id: String,
+    tracks: Vec<RenderTrack>,
+    settings: RenderSettings,
+) -> Result<String, String> {
+    let (_width, _height) = get_resolution(&settings.resolution);
+    let output_fps = settings.fps.unwrap_or(30);
+    let output_folder = if settings.output_folder.is_empty() {
+        PathBuf::from(".")
+    } else {
+        PathBuf::from(&settings.output_folder)
+    };
+
+    std::fs::create_dir_all(&output_folder)
+        .map_err(|e| format!("Failed to create output directory: {}", e))?;
+
+    let filename = if settings.output_filename.is_empty() {
+        "output.mp4".to_string()
+    } else {
+        settings.output_filename.clone()
+    };
+    let output_path = output_folder.join(&filename);
+
+    let temp_dir = std::env::temp_dir().join("music-content-tool");
+    std::fs::create_dir_all(&temp_dir)
+        .map_err(|e| format!("Failed to create temp directory: {}", e))?;
+
+    // Create audio concat list
+    let list_file_path = temp_dir.join(format!("audio_list_{}.txt", job_id));
+    let mut list_file_content = String::new();
+    for track in &tracks {
+        let escaped_path = track.path.replace('\\', "/").replace('\'', "'\\''");
+        list_file_content.push_str(&format!("file '{}'\n", escaped_path));
+    }
+    std::fs::write(&list_file_path, list_file_content)
+        .map_err(|e| format!("Failed to write audio list file: {}", e))?;
+
+    // Concatenate & apply EQ to single audio track
+    let concat_audio_path = temp_dir.join(format!("concat_audio_{}.wav", job_id));
+    let eq_filter = build_eq_filter(&settings.eq_bands);
+
+    let mut audio_cmd = Command::new("ffmpeg");
+    audio_cmd.args(&[
+        "-y",
+        "-f", "concat",
+        "-safe", "0",
+        "-i", &list_file_path.to_string_lossy(),
+        "-af", &eq_filter,
+        &concat_audio_path.to_string_lossy(),
+    ]);
+
+    #[cfg(target_os = "windows")]
+    audio_cmd.creation_flags(0x08000000);
+
+    let audio_output = audio_cmd.output().map_err(|e| format!("Audio concat failed: {}", e))?;
+    if !audio_output.status.success() {
+        let stderr = String::from_utf8_lossy(&audio_output.stderr);
+        return Err(format!("Audio concat FFmpeg error: {}", stderr.chars().take(300).collect::<String>()));
+    }
+
+    // Encoder configuration with high-speed performance flags
+    let encoder = settings.encoder.as_str();
+    let (encoder_param, preset_args, bitrate) = match encoder {
+        "h264_nvenc" => ("h264_nvenc", vec!["-preset", "p1"], "10M"),
+        "h264_qsv" => ("h264_qsv", vec!["-preset", "veryfast"], "10M"),
+        _ => ("libx264", vec!["-preset", "ultrafast", "-tune", "zerolatency"], "8M"),
+    };
+
+    // Spawn FFmpeg canvas video pipe listener (using image2pipe for ultra-fast, lightweight JPEG frame input)
+    let mut args_list: Vec<String> = vec![
+        "-y".to_string(),
+        "-f".to_string(), "image2pipe".to_string(),
+        "-vcodec".to_string(), "mjpeg".to_string(),
+        "-r".to_string(), output_fps.to_string(),
+        "-i".to_string(), "-".to_string(),
+        "-i".to_string(), concat_audio_path.to_string_lossy().to_string(),
+        "-c:v".to_string(), encoder_param.to_string(),
+    ];
+    for flag in preset_args {
+        args_list.push(flag.to_string());
+    }
+    args_list.extend_from_slice(&[
+        "-b:v".to_string(), bitrate.to_string(),
+        "-c:a".to_string(), "aac".to_string(),
+        "-b:a".to_string(), "192k".to_string(),
+        "-shortest".to_string(),
+        "-pix_fmt".to_string(), "yuv420p".to_string(),
+        output_path.to_string_lossy().to_string(),
+    ]);
+
+    let mut ffmpeg_cmd = Command::new("ffmpeg");
+    ffmpeg_cmd.args(&args_list);
+
+    ffmpeg_cmd.stdin(Stdio::piped());
+    ffmpeg_cmd.stdout(Stdio::null());
+    ffmpeg_cmd.stderr(Stdio::piped());
+
+    #[cfg(target_os = "windows")]
+    ffmpeg_cmd.creation_flags(0x08000000);
+
+    let mut child = ffmpeg_cmd.spawn().map_err(|e| format!("Failed to spawn FFmpeg pipe: {}", e))?;
+    let stdin = child.stdin.take().ok_or_else(|| "Failed to open FFmpeg stdin".to_string())?;
+
+    let render_state = app.state::<RenderState>();
+    {
+        let mut stdins = render_state.active_stdins.lock().unwrap();
+        stdins.insert(job_id.clone(), stdin);
+    }
+    {
+        let mut children = render_state.active_children.lock().unwrap();
+        children.insert(job_id.clone(), child);
+    }
+
+    Ok(concat_audio_path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub async fn push_canvas_frame_chunk(
+    app: AppHandle,
+    job_id: String,
+    frame_bytes: Vec<u8>,
+) -> Result<(), String> {
+    let render_state = app.state::<RenderState>();
+    let mut stdins = render_state.active_stdins.lock().unwrap();
+    if let Some(stdin) = stdins.get_mut(&job_id) {
+        if let Err(e) = stdin.write_all(&frame_bytes) {
+            let mut children = render_state.active_children.lock().unwrap();
+            if let Some(child) = children.remove(&job_id) {
+                let output = child.wait_with_output().ok();
+                let stderr_txt = output
+                    .map(|o| String::from_utf8_lossy(&o.stderr).to_string())
+                    .unwrap_or_default();
+                if !stderr_txt.is_empty() {
+                    return Err(format!("FFmpeg encoder error: {}", stderr_txt.chars().take(400).collect::<String>()));
+                }
+            }
+            return Err(format!("Failed to write frame to FFmpeg stdin: {}", e));
+        }
+        let _ = stdin.flush();
+        Ok(())
+    } else {
+        Err(format!("No active stdin found for job {}", job_id))
+    }
+}
+
+#[tauri::command]
+pub async fn finish_canvas_render(
+    app: AppHandle,
+    job_id: String,
+) -> Result<String, String> {
+    let render_state = app.state::<RenderState>();
+
+    // Remove stdin to close pipe (EOF)
+    {
+        let mut stdins = render_state.active_stdins.lock().unwrap();
+        stdins.remove(&job_id);
+    }
+
+    // Wait for child process to finish encoding MP4
+    let child = {
+        let mut children = render_state.active_children.lock().unwrap();
+        children.remove(&job_id)
+    };
+
+    if let Some(child) = child {
+        let output = child.wait_with_output().map_err(|e| format!("FFmpeg pipe wait failed: {}", e))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("FFmpeg encoding error: {}", stderr.chars().take(500).collect::<String>()));
+        }
+
+        let _ = app.emit("render-progress", RenderProgress {
+            job_id: job_id.clone(),
+            progress: 100.0,
+            status: "done".to_string(),
+            eta_seconds: 0.0,
+            current_time_ms: 0.0,
+            total_duration_ms: 0.0,
+            message: "Canvas Render Completed Successfully!".to_string(),
+            stage: None,
+        });
+
+        Ok("Render Completed Successfully!".to_string())
+    } else {
+        Err(format!("No active child process found for job {}", job_id))
+    }
+}
+
+#[tauri::command]
+pub async fn init_encoded_video(app: AppHandle, job_id: String) -> Result<String, String> {
+    validate_job_id(&job_id)?;
+    let temp_dir = std::env::temp_dir().join("music-content-tool");
+    std::fs::create_dir_all(&temp_dir)
+        .map_err(|error| format!("Failed to create render temp directory: {error}"))?;
+    let path = temp_dir.join(format!("encoded_video_{job_id}.mp4"));
+    let file = std::fs::File::create(&path)
+        .map_err(|error| format!("Failed to initialize encoded video: {error}"))?;
+
+    let render_state = app.state::<RenderState>();
+    render_state
+        .active_encoded_video_files
+        .lock()
+        .map_err(|_| "Encoded-video file state is unavailable".to_string())?
+        .insert(job_id.clone(), file);
+    render_state
+        .encoded_video_paths
+        .lock()
+        .map_err(|_| "Encoded-video path state is unavailable".to_string())?
+        .insert(job_id, path.clone());
+
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub async fn write_encoded_video_chunk(
+    app: AppHandle,
+    job_id: String,
+    position: u64,
+    bytes: Vec<u8>,
+) -> Result<(), String> {
+    validate_job_id(&job_id)?;
+    checked_write_end(position, bytes.len())?;
+    let render_state = app.state::<RenderState>();
+    let mut files = render_state
+        .active_encoded_video_files
+        .lock()
+        .map_err(|_| "Encoded-video file state is unavailable".to_string())?;
+    let file = files
+        .get_mut(&job_id)
+        .ok_or_else(|| format!("No encoded-video file found for job {job_id}"))?;
+    file.seek(SeekFrom::Start(position))
+        .map_err(|error| format!("Failed to seek encoded video: {error}"))?;
+    file.write_all(&bytes)
+        .map_err(|error| format!("Failed to write encoded-video chunk: {error}"))
+}
+
+#[tauri::command]
+pub async fn finish_encoded_video(app: AppHandle, job_id: String) -> Result<String, String> {
+    validate_job_id(&job_id)?;
+    let render_state = app.state::<RenderState>();
+    let mut file = render_state
+        .active_encoded_video_files
+        .lock()
+        .map_err(|_| "Encoded-video file state is unavailable".to_string())?
+        .remove(&job_id)
+        .ok_or_else(|| format!("No encoded-video file found for job {job_id}"))?;
+    file.flush()
+        .and_then(|_| file.sync_all())
+        .map_err(|error| format!("Failed to finalize encoded video: {error}"))?;
+    drop(file);
+    let path = render_state
+        .encoded_video_paths
+        .lock()
+        .map_err(|_| "Encoded-video path state is unavailable".to_string())?
+        .get(&job_id)
+        .cloned()
+        .ok_or_else(|| format!("No encoded-video path found for job {job_id}"))?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub async fn abort_encoded_video(app: AppHandle, job_id: String) -> Result<(), String> {
+    validate_job_id(&job_id)?;
+    let render_state = app.state::<RenderState>();
+    render_state
+        .active_encoded_video_files
+        .lock()
+        .map_err(|_| "Encoded-video file state is unavailable".to_string())?
+        .remove(&job_id);
+    let path = render_state
+        .encoded_video_paths
+        .lock()
+        .map_err(|_| "Encoded-video path state is unavailable".to_string())?
+        .remove(&job_id);
+    if let Some(path) = path {
+        if path.exists() {
+            std::fs::remove_file(path)
+                .map_err(|error| format!("Failed to delete incomplete encoded video: {error}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn stderr_tail(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    text.lines()
+        .rev()
+        .take(8)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+fn run_tracked_command(
+    app: &AppHandle,
+    job_id: &str,
+    command: &mut Command,
+    label: &str,
+) -> Result<std::process::Output, String> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    command.creation_flags(0x08000000);
+    let child = command
+        .spawn()
+        .map_err(|error| format!("Failed to start {label}: {error}"))?;
+    let pid = child.id();
+    app.state::<RenderState>()
+        .active_processes
+        .lock()
+        .map_err(|_| "Render process state is unavailable".to_string())?
+        .insert(job_id.to_string(), pid);
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("Failed while waiting for {label}: {error}"));
+    if let Ok(mut processes) = app.state::<RenderState>().active_processes.lock() {
+        processes.remove(job_id);
+    }
+    output
+}
+
+#[tauri::command]
+pub async fn prepare_render_audio(
+    app: AppHandle,
+    job_id: String,
+    tracks: Vec<RenderTrack>,
+    eq_bands: HashMap<String, f64>,
+    duration: f64,
+) -> Result<String, String> {
+    validate_job_id(&job_id)?;
+    if tracks.is_empty() || !duration.is_finite() || duration <= 0.0 {
+        return Err("Render audio requires tracks and a positive duration".to_string());
+    }
+    let temp_dir = std::env::temp_dir().join("music-content-tool");
+    std::fs::create_dir_all(&temp_dir)
+        .map_err(|error| format!("Failed to create render temp directory: {error}"))?;
+    let concat_path = temp_dir.join(format!("audio_concat_{job_id}.txt"));
+    let audio_path = temp_dir.join(format!("render_audio_{job_id}.m4a"));
+    let mut concat_content = String::new();
+    for track in &tracks {
+        let path = track.path.replace('\\', "/").replace('\'', "'\\''");
+        concat_content.push_str(&format!("file '{path}'\n"));
+    }
+    std::fs::write(&concat_path, concat_content)
+        .map_err(|error| format!("Failed to write audio concat list: {error}"))?;
+
+    let filter = format!(
+        "{},apad,atrim=duration={:.6}",
+        build_eq_filter(&eq_bands),
+        duration,
+    );
+    let mut command = Command::new("ffmpeg");
+    command.args([
+        "-y",
+        "-f", "concat",
+        "-safe", "0",
+        "-i", &concat_path.to_string_lossy(),
+        "-af", &filter,
+        "-vn",
+        "-c:a", "aac",
+        "-b:a", "192k",
+        &audio_path.to_string_lossy(),
+    ]);
+    let output = run_tracked_command(&app, &job_id, &mut command, "FFmpeg audio preparation")?;
+    if !output.status.success() {
+        return Err(format!("Audio preparation failed: {}", stderr_tail(&output.stderr)));
+    }
+    Ok(audio_path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub async fn mux_render_output(
+    app: AppHandle,
+    job_id: String,
+    audio_path: String,
+    output_folder: String,
+    output_filename: String,
+    width: u32,
+    height: u32,
+    fps: u32,
+    duration: f64,
+) -> Result<String, String> {
+    validate_job_id(&job_id)?;
+    let render_state = app.state::<RenderState>();
+    let video_path = render_state
+        .encoded_video_paths
+        .lock()
+        .map_err(|_| "Encoded-video path state is unavailable".to_string())?
+        .get(&job_id)
+        .cloned()
+        .ok_or_else(|| format!("No encoded video found for job {job_id}"))?;
+    let output_dir = if output_folder.is_empty() { PathBuf::from(".") } else { PathBuf::from(output_folder) };
+    std::fs::create_dir_all(&output_dir)
+        .map_err(|error| format!("Failed to create output folder: {error}"))?;
+    let filename = if output_filename.is_empty() { "output.mp4" } else { &output_filename };
+    let output_path = output_dir.join(filename);
+
+    let mut mux = Command::new("ffmpeg");
+    mux.args([
+        "-y",
+        "-i", &video_path.to_string_lossy(),
+        "-i", &audio_path,
+        "-map", "0:v:0",
+        "-map", "1:a:0",
+        "-c:v", "copy",
+        "-c:a", "copy",
+        "-shortest",
+        "-movflags", "+faststart",
+        &output_path.to_string_lossy(),
+    ]);
+    let mux_output = run_tracked_command(&app, &job_id, &mut mux, "FFmpeg stream-copy mux")?;
+    if !mux_output.status.success() {
+        return Err(format!("Final MP4 mux failed: {}", stderr_tail(&mux_output.stderr)));
+    }
+
+    let mut probe = Command::new("ffprobe");
+    probe.args([
+        "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=codec_name,width,height,r_frame_rate:format=duration",
+        "-of", "default=noprint_wrappers=1",
+        &output_path.to_string_lossy(),
+    ]);
+    let probe_output = probe.output().map_err(|error| format!("FFprobe failed: {error}"))?;
+    if !probe_output.status.success() {
+        return Err(format!("Final MP4 validation failed: {}", stderr_tail(&probe_output.stderr)));
+    }
+    let metadata = String::from_utf8_lossy(&probe_output.stdout);
+    if !metadata.contains("codec_name=h264")
+        || !metadata.contains(&format!("width={width}"))
+        || !metadata.contains(&format!("height={height}"))
+        || !metadata.contains(&format!("r_frame_rate={fps}/1"))
+    {
+        return Err(format!("Final MP4 video validation mismatch: {}", metadata.replace('\n', ", ")));
+    }
+    let probed_duration = metadata
+        .lines()
+        .find_map(|line| line.strip_prefix("duration="))
+        .and_then(|value| value.parse::<f64>().ok())
+        .ok_or_else(|| "Final MP4 duration was not reported".to_string())?;
+    if (probed_duration - duration).abs() > (1.0 / fps.max(1) as f64 + 0.15) {
+        return Err(format!("Final MP4 duration mismatch: expected {duration:.3}s, got {probed_duration:.3}s"));
+    }
+
+    let audio_probe = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name", "-of", "csv=p=0", &output_path.to_string_lossy()])
+        .output()
+        .map_err(|error| format!("Audio validation failed: {error}"))?;
+    if String::from_utf8_lossy(&audio_probe.stdout).trim() != "aac" {
+        return Err("Final MP4 does not contain AAC audio".to_string());
+    }
+
+    let _ = std::fs::remove_file(&video_path);
+    let _ = std::fs::remove_file(&audio_path);
+    let _ = std::fs::remove_file(std::env::temp_dir().join("music-content-tool").join(format!("audio_concat_{job_id}.txt")));
+    if let Ok(mut paths) = render_state.encoded_video_paths.lock() {
+        paths.remove(&job_id);
+    }
+    Ok(output_path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub async fn init_webm_recording(
+    app: AppHandle,
+    job_id: String,
+) -> Result<String, String> {
+    let temp_dir = std::env::temp_dir().join("music-content-tool");
+    std::fs::create_dir_all(&temp_dir)
+        .map_err(|e| format!("Failed to create temp directory: {}", e))?;
+
+    let temp_webm_path = temp_dir.join(format!("recording_{}.webm", job_id));
+    let file = std::fs::File::create(&temp_webm_path)
+        .map_err(|e| format!("Failed to create temp WebM file: {}", e))?;
+
+    let render_state = app.state::<RenderState>();
+    let mut files = render_state.active_webm_files.lock().unwrap();
+    files.insert(job_id.clone(), file);
+
+    Ok(temp_webm_path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub async fn append_webm_chunk(
+    app: AppHandle,
+    job_id: String,
+    chunk_bytes: Vec<u8>,
+) -> Result<(), String> {
+    let render_state = app.state::<RenderState>();
+    let mut files = render_state.active_webm_files.lock().unwrap();
+    if let Some(file) = files.get_mut(&job_id) {
+        file.write_all(&chunk_bytes)
+            .map_err(|e| format!("Failed to write WebM chunk: {}", e))?;
+        let _ = file.flush();
+        Ok(())
+    } else {
+        Err(format!("No active WebM file found for job {}", job_id))
+    }
+}
+
+#[tauri::command]
+pub async fn finish_webm_recording(
+    app: AppHandle,
+    job_id: String,
+    tracks: Vec<RenderTrack>,
+    settings: RenderSettings,
+) -> Result<String, String> {
+    // Drop file handle so file is completely flushed and closed
+    {
+        let render_state = app.state::<RenderState>();
+        let mut files = render_state.active_webm_files.lock().unwrap();
+        files.remove(&job_id);
+    }
+
+    let temp_dir = std::env::temp_dir().join("music-content-tool");
+    let temp_webm_path = temp_dir.join(format!("recording_{}.webm", job_id));
+
+    let output_folder = if settings.output_folder.is_empty() {
+        PathBuf::from(".")
+    } else {
+        PathBuf::from(&settings.output_folder)
+    };
+
+    std::fs::create_dir_all(&output_folder)
+        .map_err(|e| format!("Failed to create output folder: {}", e))?;
+
+    let filename = if settings.output_filename.is_empty() {
+        "output.mp4".to_string()
+    } else {
+        settings.output_filename.clone()
+    };
+    let output_path = output_folder.join(&filename);
+
+    let total_duration_ms: f64 = tracks.iter().map(|t| t.duration * 1000.0).sum();
+
+    let _ = app.emit("render-progress", RenderProgress {
+        job_id: job_id.clone(),
+        progress: 0.0,
+        status: "rendering".to_string(),
+        eta_seconds: 0.0,
+        current_time_ms: 0.0,
+        total_duration_ms,
+        message: "Tahap 2/2: Memulai Penggabungan Video & Audio (0%)...".to_string(),
+        stage: Some(2),
+    });
+
+    let concat_file = temp_dir.join(format!("audio_concat_{}.txt", job_id));
+    let has_audio = !tracks.is_empty();
+    if has_audio {
+        let mut concat_content = String::new();
+        for track in &tracks {
+            let formatted_path = track.path.replace("\\", "/").replace("'", "'\\''");
+            concat_content.push_str(&format!("file '{}'\n", formatted_path));
+        }
+        let _ = std::fs::write(&concat_file, &concat_content);
+    }
+
+    let mut cmd = Command::new("ffmpeg");
+    cmd.arg("-y");
+    cmd.args(&["-i", &temp_webm_path.to_string_lossy()]);
+    if has_audio && concat_file.exists() {
+        cmd.args(&["-f", "concat", "-safe", "0", "-i", &concat_file.to_string_lossy()]);
+        cmd.args(&[
+            "-c:v", "libx264",
+            "-preset", "ultrafast",
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-shortest",
+            "-pix_fmt", "yuv420p",
+            "-progress", "pipe:1",
+            &output_path.to_string_lossy(),
+        ]);
+    } else {
+        cmd.args(&[
+            "-c:v", "libx264",
+            "-preset", "ultrafast",
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-pix_fmt", "yuv420p",
+            "-progress", "pipe:1",
+            &output_path.to_string_lossy(),
+        ]);
+    }
+
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(0x08000000);
+
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| format!("FFmpeg conversion spawn error: {}", e))?;
+    let stdout = child.stdout.take().ok_or("Failed to capture FFmpeg stdout")?;
+
+    let job_id_clone = job_id.clone();
+    let app_clone = app.clone();
+
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        #[allow(unused_assignments)]
+        let mut current_time_ms: f64 = 0.0;
+
+        for line in reader.lines() {
+            let line = match line {
+                Ok(l) => l,
+                Err(_) => break,
+            };
+
+            if line.starts_with("out_time_ms=") {
+                if let Ok(time_us) = line.trim_start_matches("out_time_ms=").parse::<f64>() {
+                    current_time_ms = time_us / 1000.0;
+                    let stage2_pct = if total_duration_ms > 0.0 {
+                        (current_time_ms / total_duration_ms * 100.0).min(100.0)
+                    } else {
+                        50.0
+                    };
+
+                    let _ = app_clone.emit("render-progress", RenderProgress {
+                        job_id: job_id_clone.clone(),
+                        progress: stage2_pct,
+                        status: "rendering".to_string(),
+                        eta_seconds: 0.0,
+                        current_time_ms,
+                        total_duration_ms,
+                        message: format!("Tahap 2/2: Penggabungan Video & Audio ({:.0}%)...", stage2_pct),
+                        stage: Some(2),
+                    });
+                }
+            }
+        }
+    });
+
+    let exit_status = child.wait().map_err(|e| format!("FFmpeg conversion wait error: {}", e))?;
+    if !exit_status.success() {
+        return Err("FFmpeg WebM to MP4 conversion failed".to_string());
+    }
+
+    let _ = std::fs::remove_file(&temp_webm_path);
+    if has_audio {
+        let _ = std::fs::remove_file(&concat_file);
+    }
+
+    let _ = app.emit("render-progress", RenderProgress {
+        job_id: job_id.clone(),
+        progress: 100.0,
+        status: "done".to_string(),
+        eta_seconds: 0.0,
+        current_time_ms: total_duration_ms,
+        total_duration_ms,
+        message: "Tahap 2/2 Selesai! Video MP4 Berhasil Dibuat (100%)".to_string(),
+        stage: Some(2),
+    });
+
+    Ok("Video Render Completed Successfully!".to_string())
+}
+
+#[tauri::command]
+pub async fn save_canvas_recording(
+    app: AppHandle,
+    job_id: String,
+    webm_bytes: Vec<u8>,
+    tracks: Vec<RenderTrack>,
+    settings: RenderSettings,
+) -> Result<String, String> {
+    init_webm_recording(app.clone(), job_id.clone()).await?;
+    append_webm_chunk(app.clone(), job_id.clone(), webm_bytes).await?;
+    finish_webm_recording(app, job_id, tracks, settings).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_render_job_id() {
+        assert!(validate_job_id("job-123_ab").is_ok());
+        assert!(validate_job_id("../escape").is_err());
+        assert!(validate_job_id("").is_err());
+    }
+
+    #[test]
+    fn rejects_offset_overflow() {
+        assert!(checked_write_end(u64::MAX, 1).is_err());
+        assert_eq!(checked_write_end(99, 2).unwrap(), 101);
+    }
 }
