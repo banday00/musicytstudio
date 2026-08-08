@@ -1627,14 +1627,14 @@ export function PreviewPlayer() {
           <div className="absolute inset-0 bg-black/75 backdrop-blur-md z-30 flex flex-col items-center justify-center gap-3 text-white p-6 border-2 border-red-500/60 rounded-lg pointer-events-auto">
             <div className="flex items-center gap-2 bg-red-600 text-white font-bold px-4 py-1.5 rounded-full text-xs shadow-xl uppercase tracking-wider animate-pulse">
               <span className="w-2.5 h-2.5 rounded-full bg-white animate-ping" />
-              <Video size={14} /> Rendering H.264 via MediaBunny (Locked)
+              <Video size={14} /> Recording WebM via MediaRecorder (Locked)
             </div>
             <div className="flex items-center gap-2 text-sm text-slate-200 font-medium bg-black/50 px-4 py-2 rounded-lg border border-white/10">
               <Lock size={16} className="text-amber-400" /> Snapshot project dikunci agar hasil export tetap sama dengan preview.
             </div>
             {isFinishingRecording && (
               <div className="flex items-center gap-2 text-xs text-cyan-300 bg-cyan-950/90 px-3.5 py-1.5 rounded-md border border-cyan-500/40 animate-bounce shadow-lg">
-                <Loader2 size={14} className="animate-spin" /> Memproses output MP4...
+                <Loader2 size={14} className="animate-spin" /> Menyimpan output WebM...
               </div>
             )}
           </div>
