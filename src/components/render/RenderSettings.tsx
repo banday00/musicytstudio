@@ -17,24 +17,20 @@ import {
   X,
 } from "lucide-react";
 import { useProjectStore } from "../../store/useProjectStore";
-import type { GpuInfo, RenderJob, BeatEffectPreset, BeatMotionStyle, BeatFreqBand, VisualizerShape, VisualizerPosition, VisualizerColor } from "../../types";
-import { beginProjectExport, finishProjectExport } from "../../lib/render/activeExports";
-import { resolutionSize } from "../../lib/render/timeline";
+import type { BeatEffectPreset, BeatMotionStyle, BeatFreqBand, RenderResolution, VisualizerShape, VisualizerPosition, VisualizerColor } from "../../types";
+import { normalizeWebmFilename } from "../../lib/render/mediaRecorderWebm";
 
 export function RenderSettings() {
   const {
     renderSettings,
     updateRenderSettings,
     tracks,
-    eqBands,
     backgroundImage,
     overlayVideos,
     addRenderJob,
-    updateJobProgress,
     startRealtimeRecording,
-    stopRealtimeRecording,
+    isRecordingRender,
     projectName,
-    visualSeed,
     beatEffectPreset,
     applyBeatPreset,
     updateBeatEffect,
@@ -43,13 +39,12 @@ export function RenderSettings() {
   } = useProjectStore();
 
   const [isStarting, setIsStarting] = useState(false);
-  const gpuInfo: GpuInfo = { nvenc: false, qsv: false, recommended: "webcodecs" };
 
   // Auto-generate unix timestamp filename on mount
   useEffect(() => {
     const unixTs = Math.floor(Date.now() / 1000); // e.g., 1746204594
     const safeProjectName = projectName.replace(/[^a-zA-Z0-9]/g, "_");
-    const newFilename = `${safeProjectName}_${unixTs}.mp4`;
+    const newFilename = `${safeProjectName}_${unixTs}.webm`;
     updateRenderSettings({ outputFilename: newFilename });
   }, [projectName, updateRenderSettings]);
 
@@ -67,128 +62,60 @@ export function RenderSettings() {
     }
   }, [updateRenderSettings]);
 
-  const handleAddToQueue = useCallback(async () => {
+  const handleAddToQueue = useCallback(() => {
     console.log("[RENDER] handleAddToQueue called. tracks:", tracks.length, "outputFolder:", renderSettings.outputFolder);
     if (tracks.length === 0) return;
     if (!renderSettings.outputFolder) return;
+    if (isRecordingRender || isStarting) return;
 
     setIsStarting(true);
-    let startedJobId: string | null = null;
     try {
       const jobId = `job-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      startedJobId = jobId;
-      const filename =
-        renderSettings.outputFilename ||
-        `${projectName.replace(/[^a-zA-Z0-9]/g, "_")}.mp4`;
+      const filename = normalizeWebmFilename(
+        renderSettings.outputFilename
+          || projectName.replace(/[^a-zA-Z0-9]/g, "_"),
+      );
 
       const totalDuration = tracks.reduce((acc, t) => acc + t.duration, 0);
+      const totalDurationMs = totalDuration * 1000;
       console.log("[RENDER] Creating job:", jobId, "totalDuration:", totalDuration, "s");
 
       // Create job entry in store
-      const job: RenderJob = {
+      const job = {
         id: jobId,
         name: filename,
-        status: "waiting",
+        status: "waiting" as const,
         progress: 0,
-        etaSeconds: 0,
+        etaSeconds: Math.ceil(totalDuration),
         currentTimeMs: 0,
-        totalDurationMs: totalDuration * 1000,
-        message: "Queued...",
+        totalDurationMs,
+        message: "Menyiapkan perekaman WebM...",
         createdAt: Date.now(),
         outputFolder: renderSettings.outputFolder,
       };
       addRenderJob(job);
-      updateRenderSettings({ encoder: "webcodecs" });
+      updateRenderSettings({
+        encoder: "mediarecorder",
+        outputFilename: filename,
+      });
       startRealtimeRecording(jobId);
-      updateJobProgress(jobId, {
-        job_id: jobId,
-        progress: 1,
-        status: "rendering",
-        eta_seconds: 0,
-        current_time_ms: 0,
-        total_duration_ms: totalDuration * 1000,
-        message: "Menyiapkan renderer Canvas deterministik...",
-      });
-      const { width, height } = resolutionSize(renderSettings.resolution);
-      const signal = beginProjectExport(jobId);
-      const snapshot = {
-        jobId,
-        visualSeed,
-        width,
-        height,
-        fps: renderSettings.fps,
-        duration: totalDuration,
-        tracks: tracks.map((track) => ({ ...track })),
-        settings: {
-          ...renderSettings,
-          encoder: "webcodecs",
-          outputFilename: filename,
-          backgroundImage,
-          centerLogo,
-          overlayVideos: [...overlayVideos],
-          eqBands: { ...eqBands },
-        },
-        overlaySegments: [],
-      };
-      const { exportProjectVideo } = await import("../../lib/render/exportProjectVideo");
-      await exportProjectVideo(snapshot, {
-        signal,
-        onProgress: (progress) => updateJobProgress(jobId, {
-          job_id: jobId,
-          progress: progress.progress,
-          status: "rendering",
-          eta_seconds: 0,
-          current_time_ms: progress.completedFrames
-            ? (progress.completedFrames / renderSettings.fps) * 1000
-            : 0,
-          total_duration_ms: totalDuration * 1000,
-          message: progress.message,
-          stage: progress.phase === "analysis" || progress.phase === "video" ? 1 : 2,
-        }),
-      });
-      updateJobProgress(jobId, {
-        job_id: jobId,
-        progress: 100,
-        status: "done",
-        eta_seconds: 0,
-        current_time_ms: totalDuration * 1000,
-        total_duration_ms: totalDuration * 1000,
-        message: "MP4 H.264 + AAC selesai dan sudah divalidasi.",
-        stage: 2,
-      });
     } catch (err) {
       console.error("[RENDER] Failed to start render:", err);
-      const message = err instanceof Error ? err.message : String(err);
-      const cancelled = err instanceof DOMException && err.name === "AbortError";
-      if (startedJobId) {
-        updateJobProgress(startedJobId, {
-          job_id: startedJobId,
-          progress: 0,
-          status: cancelled ? "cancelled" : "error",
-          eta_seconds: 0,
-          current_time_ms: 0,
-          total_duration_ms: tracks.reduce((sum, track) => sum + track.duration, 0) * 1000,
-          message: cancelled ? "Render dibatalkan." : message,
-        });
-      }
     } finally {
-      if (startedJobId) finishProjectExport(startedJobId);
-      stopRealtimeRecording();
       setIsStarting(false);
     }
-  }, [tracks, renderSettings, eqBands, backgroundImage, centerLogo, overlayVideos, projectName, visualSeed, addRenderJob, startRealtimeRecording, stopRealtimeRecording, updateJobProgress]);
+  }, [tracks, renderSettings, projectName, addRenderJob, startRealtimeRecording, updateRenderSettings, isRecordingRender, isStarting]);
 
   const resolutions = [
     { value: "720p", label: "720p HD", detail: "1280×720" },
     { value: "1080p", label: "1080p Full HD", detail: "1920×1080" },
-    { value: "4k", label: "4K Ultra HD", detail: "3840×2160" },
-  ];
+  ] satisfies Array<{ value: RenderResolution; label: string; detail: string }>;
 
   const encoderLabel = (enc: string) => {
     switch (enc) {
       case "h264_nvenc": return "NVIDIA NVENC";
       case "h264_qsv": return "Intel QuickSync";
-      case "webcodecs": return "WebCodecs H.264 (Auto)";
+      case "mediarecorder": return "MediaRecorder WebM (VP8/Opus)";
       case "libx264": return "CPU (libx264)";
       default: return enc;
     }
@@ -209,7 +136,7 @@ export function RenderSettings() {
         <label className="text-[11px] font-medium text-[var(--color-text-muted)] uppercase tracking-wide mb-2 flex items-center gap-1.5">
           <Monitor size={12} /> Resolution
         </label>
-        <div className="grid grid-cols-3 gap-2 mt-2">
+        <div className="grid grid-cols-2 gap-2 mt-2">
           {resolutions.map((res) => (
             <button
               key={res.value}
@@ -218,7 +145,7 @@ export function RenderSettings() {
                   ? "border-[var(--color-accent)] bg-[var(--color-accent-dim)] text-[var(--color-accent-light)]"
                   : "border-[var(--color-border)] bg-[var(--color-surface-0)] text-[var(--color-text-secondary)] hover:border-[var(--color-border-hover)]"
               }`}
-              onClick={() => updateRenderSettings({ resolution: res.value as "720p" | "1080p" | "4k" })}
+              onClick={() => updateRenderSettings({ resolution: res.value })}
             >
               <span className="text-xs font-semibold">{res.label}</span>
               <span className="text-[9px] opacity-60">{res.detail}</span>
@@ -232,39 +159,13 @@ export function RenderSettings() {
         <label className="text-[11px] font-medium text-[var(--color-text-muted)] uppercase tracking-wide mb-2 flex items-center gap-1.5">
           <Cpu size={12} /> Encoder
         </label>
-        {gpuInfo && (
-          <div className="flex items-center gap-2 mt-1 mb-2">
-            {gpuInfo.nvenc && (
-              <span className="status-badge status-done flex items-center gap-1">
-                <Zap size={9} /> NVIDIA
-              </span>
-            )}
-            {gpuInfo.qsv && (
-              <span className="status-badge status-done flex items-center gap-1">
-                <Zap size={9} /> Intel
-              </span>
-            )}
-            {!gpuInfo.nvenc && !gpuInfo.qsv && (
-              <span className="status-badge status-waiting flex items-center gap-1">
-                <Zap size={9} /> WebCodecs Auto
-              </span>
-            )}
-          </div>
-        )}
         <select
           className="select mt-1"
-          value="webcodecs"
+          value="mediarecorder"
           onChange={() => {}}
           disabled
         >
-          <option value="webcodecs">H.264 WebCodecs (MediaBunny)</option>
-          <option value="libx264">CPU — libx264 (Universal)</option>
-          {gpuInfo?.nvenc && (
-            <option value="h264_nvenc">NVIDIA — h264_nvenc (Fast)</option>
-          )}
-          {gpuInfo?.qsv && (
-            <option value="h264_qsv">Intel — h264_qsv (Fast)</option>
-          )}
+          <option value="mediarecorder">WebM MediaRecorder (VP8/Opus)</option>
         </select>
       </div>
 
@@ -801,7 +702,7 @@ export function RenderSettings() {
           className="input mt-1"
           value={renderSettings.outputFilename}
           onChange={(e) => updateRenderSettings({ outputFilename: e.target.value })}
-          placeholder={`${projectName.replace(/[^a-zA-Z0-9]/g, "_")}.mp4`}
+          placeholder={`${projectName.replace(/[^a-zA-Z0-9]/g, "_")}.webm`}
         />
       </div>
 
@@ -809,7 +710,7 @@ export function RenderSettings() {
       <button
         className="btn btn-accent w-full py-3 text-sm font-semibold mt-2"
         onClick={handleAddToQueue}
-        disabled={tracks.length === 0 || !renderSettings.outputFolder || isStarting}
+        disabled={tracks.length === 0 || !renderSettings.outputFolder || isStarting || isRecordingRender}
       >
         {isStarting ? (
           <>

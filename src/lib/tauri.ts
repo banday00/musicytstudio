@@ -139,18 +139,6 @@ export async function initEncodedVideo(jobId: string): Promise<string> {
   return invoke("init_encoded_video", { jobId });
 }
 
-export async function writeEncodedVideoChunk(
-  jobId: string,
-  position: number,
-  bytes: Uint8Array,
-): Promise<void> {
-  return invoke("write_encoded_video_chunk", {
-    jobId,
-    position,
-    bytes: Array.from(bytes),
-  });
-}
-
 export async function finishEncodedVideo(jobId: string): Promise<string> {
   return invoke("finish_encoded_video", { jobId });
 }
@@ -179,43 +167,6 @@ export async function muxRenderOutput(params: {
   duration: number;
 }): Promise<string> {
   return invoke("mux_render_output", params);
-}
-
-export async function initWebmRecording(jobId: string): Promise<string> {
-  return invoke("init_webm_recording", { jobId });
-}
-
-export async function appendWebmChunk(jobId: string, chunkBytes: Uint8Array): Promise<void> {
-  return invoke("append_webm_chunk", {
-    jobId,
-    chunkBytes: Array.from(chunkBytes),
-  });
-}
-
-export async function finishWebmRecording(
-  jobId: string,
-  tracks: StartRenderParams["tracks"],
-  settings: StartRenderParams["settings"]
-): Promise<string> {
-  return invoke("finish_webm_recording", {
-    jobId,
-    tracks,
-    settings,
-  });
-}
-
-export async function saveCanvasRecording(
-  jobId: string,
-  webmBytes: Uint8Array,
-  tracks: StartRenderParams["tracks"],
-  settings: StartRenderParams["settings"]
-): Promise<string> {
-  return invoke("save_canvas_recording", {
-    jobId,
-    webmBytes: Array.from(webmBytes),
-    tracks,
-    settings,
-  });
 }
 
 export async function cancelRender(jobId: string): Promise<void> {

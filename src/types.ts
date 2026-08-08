@@ -54,9 +54,11 @@ export const DEFAULT_OVERLAY_EFFECT_SETTINGS: OverlayEffectSettings = {
   reactToBeat: true,
 };
 
+export type RenderResolution = "720p" | "1080p";
+
 export interface RenderSettings {
-  resolution: "720p" | "1080p" | "4k";
-  encoder: string;          // "h264_nvenc" | "h264_qsv" | "libx264"
+  resolution: RenderResolution;
+  encoder: string;          // Active export path: "mediarecorder"
   outputFolder: string;
   outputFilename: string;
   backgroundImage: string | null;
@@ -112,6 +114,35 @@ export const BEAT_EFFECT_PRESETS: Record<Exclude<BeatEffectPreset, "custom">, Be
 
 export const DEFAULT_BEAT_EFFECT: BeatEffectSettings = { ...BEAT_EFFECT_PRESETS.off };
 
+export type RenderBottleneck = "overlay" | "draw" | "encode" | "write" | "unknown";
+
+export interface RenderDiagnostics {
+  completedFrames: number;
+  totalFrames: number;
+  elapsedMs: number;
+  effectiveFps: number;
+  cumulativeMs: {
+    overlayDecode: number;
+    canvasDraw: number;
+    encodeWait: number;
+    writerWait: number;
+  };
+  perFrameMs: {
+    overlay: number;
+    draw: number;
+    encode: number;
+    write: number;
+  };
+  phaseSharePercent: {
+    overlay: number;
+    draw: number;
+    encode: number;
+    write: number;
+  };
+  hardwareAccelerationPreference: "prefer-hardware" | "no-preference";
+  bottleneck: RenderBottleneck;
+}
+
 export interface RenderJob {
   id: string;
   name: string;
@@ -124,6 +155,7 @@ export interface RenderJob {
   createdAt: number;       // timestamp
   outputFolder?: string;
   stage?: number;          // 1 (Screen Recording) or 2 (Audio & Video Muxing)
+  diagnostics?: RenderDiagnostics;
 }
 
 export type RenderJobStatus = "waiting" | "rendering" | "done" | "error" | "cancelled";
@@ -137,6 +169,7 @@ export interface RenderProgress {
   total_duration_ms: number;
   message: string;
   stage?: number;
+  diagnostics?: RenderDiagnostics;
 }
 
 // ==========================================

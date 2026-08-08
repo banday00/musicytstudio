@@ -32,9 +32,6 @@ export async function exportCanvasVideo(options: StartCanvasExportOptions): Prom
   if (renderSettings.resolution === "720p") {
     width = 1280;
     height = 720;
-  } else if (renderSettings.resolution === "4k") {
-    width = 3840;
-    height = 2160;
   }
   const fps = renderSettings.fps || 30;
 

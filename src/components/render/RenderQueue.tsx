@@ -14,18 +14,29 @@ import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { useProjectStore } from "../../store/useProjectStore";
 import { cancelProjectExport } from "../../lib/render/activeExports";
 import { formatEta } from "../../types";
+import { formatRenderDiagnostics } from "../../lib/render/renderProfiler";
 import clsx from "clsx";
 
 export function RenderQueue() {
-  const { renderJobs, removeJob, clearCompletedJobs } = useProjectStore();
+  const {
+    renderJobs,
+    removeJob,
+    clearCompletedJobs,
+    activeRenderJobId,
+    triggerCancelRecording,
+  } = useProjectStore();
 
   const handleCancel = useCallback(async (jobId: string) => {
+    if (jobId === activeRenderJobId) {
+      triggerCancelRecording();
+      return;
+    }
     try {
       await cancelProjectExport(jobId);
     } catch (err) {
       console.error("Failed to cancel:", err);
     }
-  }, []);
+  }, [activeRenderJobId, triggerCancelRecording]);
 
   if (renderJobs.length === 0) {
     return (
@@ -133,6 +144,16 @@ export function RenderQueue() {
                 </div>
               )}
             </div>
+            {job.diagnostics && (
+              <div className="mt-1 space-y-0.5 text-[10px] font-mono leading-4">
+                <div className="text-[var(--color-text-secondary)] whitespace-normal break-words">
+                  {formatRenderDiagnostics(job.diagnostics)}
+                </div>
+                <div className="text-[var(--color-text-muted)]">
+                  hardware requested: {job.diagnostics.hardwareAccelerationPreference}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Actions */}

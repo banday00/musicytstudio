@@ -9,13 +9,37 @@ import type {
   BeatEffectPreset,
   OverlayEffectSettings,
 } from "../types";
-import { normalizeVisualSeed } from "../lib/render/timeline";
+import {
+  normalizeRenderResolution,
+  normalizeVisualSeed,
+} from "../lib/render/timeline";
+import {
+  normalizeWebmFilename,
+  normalizeWebmFps,
+} from "../lib/render/mediaRecorderWebm";
 import {
   EQ_PRESETS,
   BEAT_EFFECT_PRESETS,
   DEFAULT_BEAT_EFFECT,
   DEFAULT_OVERLAY_EFFECT_SETTINGS,
 } from "../types";
+
+export function mergeRenderJobProgress(
+  job: RenderJob,
+  progress: RenderProgress,
+): RenderJob {
+  return {
+    ...job,
+    progress: progress.progress,
+    status: progress.status as RenderJob["status"],
+    etaSeconds: progress.eta_seconds,
+    currentTimeMs: progress.current_time_ms,
+    totalDurationMs: progress.total_duration_ms,
+    message: progress.message,
+    stage: progress.stage ?? (job.stage || 1),
+    diagnostics: progress.diagnostics ?? job.diagnostics,
+  };
+}
 
 interface ProjectStore {
   // ==========================================
@@ -115,9 +139,9 @@ const DEFAULT_EQ: Record<string, number> = {
 
 const DEFAULT_RENDER_SETTINGS: RenderSettings = {
   resolution: "1080p",
-  encoder: "webcodecs",
+  encoder: "mediarecorder",
   outputFolder: "",
-  outputFilename: "output.mp4",
+  outputFilename: "output.webm",
   backgroundImage: null,
   overlayImage: null,
   overlayImageX: 50,
@@ -312,16 +336,7 @@ export const useProjectStore = create<ProjectStore>((set) => ({
     set((state) => ({
       renderJobs: state.renderJobs.map((job) =>
         job.id === jobId
-          ? {
-              ...job,
-              progress: progress.progress,
-              status: progress.status as RenderJob["status"],
-              etaSeconds: progress.eta_seconds,
-              currentTimeMs: progress.current_time_ms,
-              totalDurationMs: progress.total_duration_ms,
-              message: progress.message,
-              stage: progress.stage ?? (job.stage || 1),
-            }
+          ? mergeRenderJobProgress(job, progress)
           : job
       ),
     })),
@@ -364,7 +379,10 @@ export const useProjectStore = create<ProjectStore>((set) => ({
     }
     // Backward compat: old projects don't have beatEffect or missing beatEffect properties
     const mergedSettings = { ...DEFAULT_RENDER_SETTINGS, ...data.renderSettings };
-    mergedSettings.encoder = "webcodecs";
+    mergedSettings.resolution = normalizeRenderResolution(data.renderSettings.resolution);
+    mergedSettings.encoder = "mediarecorder";
+    mergedSettings.outputFilename = normalizeWebmFilename(mergedSettings.outputFilename);
+    mergedSettings.fps = normalizeWebmFps(mergedSettings.fps);
     mergedSettings.beatEffect = {
       ...DEFAULT_BEAT_EFFECT,
       ...(mergedSettings.beatEffect || {}),

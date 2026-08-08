@@ -21,7 +21,6 @@ import { RenderSettings } from "./components/render/RenderSettings";
 import { RenderQueue } from "./components/render/RenderQueue";
 import { formatDuration } from "./types";
 import type { ProjectInfo, ProjectData } from "./types";
-import { cancelProjectExport } from "./lib/render/activeExports";
 
 function App() {
   const [projects, setProjects] = useState<ProjectInfo[]>([]);
@@ -270,15 +269,31 @@ function App() {
       {/* ====== FULL SCREEN RECORDING LOCK POPUP MODAL ====== */}
       {store.isRecordingRender && (() => {
         const activeJob = store.renderJobs.find((j) => j.id === store.activeRenderJobId);
-        const currentStage = activeJob?.stage || (activeJob?.status === "done" ? 2 : 1);
-        const pct = Math.round(activeJob?.progress || 0);
-        const curMs = activeJob?.currentTimeMs || 0;
-        const totalMs = activeJob?.totalDurationMs || 0;
-        const message = activeJob?.message || "Menyiapkan render deterministik...";
-
+        const pct = Math.min(100, Math.max(0, Math.round(activeJob?.progress ?? 0)));
+        const curMs = Math.max(0, activeJob?.currentTimeMs ?? 0);
+        const totalMs = Math.max(0, activeJob?.totalDurationMs ?? 0);
+        const message = activeJob?.message || "Menyiapkan perekaman WebM realtime...";
         const isDone = activeJob?.status === "done";
-        const stage1Pct = currentStage > 1 || isDone ? 100 : pct;
-        const stage2Pct = currentStage === 2 ? pct : (isDone ? 100 : 0);
+        const isError = activeJob?.status === "error";
+        const isCancelled = activeJob?.status === "cancelled";
+        const isTerminal = isDone || isError || isCancelled;
+        const title = isDone
+          ? "WebM selesai"
+          : isError
+            ? "Render WebM gagal"
+            : isCancelled
+              ? "Render WebM dibatalkan"
+              : "Merekam WebM realtime";
+        const badgeClass = isDone
+          ? "bg-emerald-600/90"
+          : isError || isCancelled
+            ? "bg-amber-600/90"
+            : "bg-red-600/90";
+        const accentTextClass = isDone
+          ? "text-emerald-400"
+          : isError || isCancelled
+            ? "text-amber-400"
+            : "text-red-400";
 
         return (
           <div
@@ -293,116 +308,80 @@ function App() {
             <div className="bg-[#0f172a]/95 border-2 border-red-500/80 rounded-2xl p-8 max-w-lg w-full shadow-[0_0_60px_rgba(239,68,68,0.3)] flex flex-col items-center gap-5 text-center animate-in fade-in zoom-in duration-200">
 
               {/* Badge & Lock Icon */}
-              <div className="flex items-center gap-2 bg-red-600/90 text-white font-bold px-4 py-1.5 rounded-full text-xs shadow-lg uppercase tracking-wider animate-pulse">
-                <span className="w-2.5 h-2.5 rounded-full bg-white animate-ping" />
-                <Video size={14} /> MEDIABUNNY H.264 / MP4
+              <div className={`flex items-center gap-2 ${badgeClass} text-white font-bold px-4 py-1.5 rounded-full text-xs shadow-lg uppercase tracking-wider ${isTerminal ? "" : "animate-pulse"}`}>
+                <span className={`w-2.5 h-2.5 rounded-full bg-white ${isTerminal ? "" : "animate-ping"}`} />
+                <Video size={14} /> MEDIARECORDER WEBM
               </div>
 
               {/* Title & Subtext */}
               <div className="space-y-1.5">
                 <h3 className="text-xl font-extrabold text-white flex items-center justify-center gap-2">
-                  <Lock size={20} className="text-amber-400" />
-                  {currentStage === 1 ? "Tahap 1: Analisis & Render Frame" : "Tahap 2: Audio & Finalisasi MP4"}
+                  <Lock size={20} className={accentTextClass} />
+                  {title}
                 </h3>
                 <p className="text-xs text-slate-300 max-w-md">
                   {message}
                 </p>
               </div>
 
-              {/* 2-Stage Progress Cards */}
+              {/* Single realtime progress */}
               <div className="w-full bg-slate-900/90 border border-white/10 rounded-xl p-4 flex flex-col gap-4 text-left">
-
-                {/* TAHAP 1 CARD */}
                 <div className={`p-3 rounded-lg border transition-all ${
-                  currentStage === 1 && !isDone
-                    ? "bg-red-950/40 border-red-500/50 shadow-md"
-                    : "bg-slate-800/40 border-emerald-500/40"
-                }`}>
-                  <div className="flex justify-between items-center text-xs mb-1.5">
-                    <span className="font-semibold text-slate-200 flex items-center gap-1.5">
-                      {currentStage > 1 || isDone ? (
-                        <CheckCircle2 size={15} className="text-emerald-400 flex-shrink-0" />
-                      ) : (
-                        <span className="w-2 h-2 rounded-full bg-red-500 animate-ping flex-shrink-0" />
-                      )}
-                      Tahap 1: Analisis & Render Canvas (0% - 85%)
-                    </span>
-                    <span className={`font-mono text-xs font-extrabold ${currentStage > 1 || isDone ? "text-emerald-400" : "text-red-400"}`}>
-                      {stage1Pct}%
-                    </span>
-                  </div>
-                  <div className="w-full bg-slate-800 rounded-full h-2.5 overflow-hidden border border-white/10">
-                    <div
-                      className={`h-full rounded-full transition-all duration-300 ${
-                        currentStage > 1 || isDone ? "bg-emerald-500" : "bg-gradient-to-r from-red-600 via-rose-500 to-pink-500"
-                      }`}
-                      style={{ width: `${Math.max(2, stage1Pct)}%` }}
-                    />
-                  </div>
-                  <div className="text-[10px] text-slate-400 mt-1 flex justify-between">
-                    <span>Frame deterministik dengan seluruh efek preview</span>
-                    <span className="font-mono text-cyan-400">
-                      {formatDuration(curMs / 1000)} / {formatDuration(totalMs / 1000)}
-                    </span>
-                  </div>
-                </div>
-
-                {/* TAHAP 2 CARD */}
-                <div className={`p-3 rounded-lg border transition-all ${
-                  currentStage === 2 && !isDone
-                    ? "bg-cyan-950/40 border-cyan-500/50 shadow-md animate-pulse"
-                    : isDone
-                      ? "bg-slate-800/40 border-emerald-500/40"
-                      : "bg-slate-800/20 border-white/5 opacity-60"
+                  isDone
+                    ? "bg-emerald-950/30 border-emerald-500/40"
+                    : isError || isCancelled
+                      ? "bg-amber-950/30 border-amber-500/40"
+                      : "bg-red-950/40 border-red-500/50 shadow-md"
                 }`}>
                   <div className="flex justify-between items-center text-xs mb-1.5">
                     <span className="font-semibold text-slate-200 flex items-center gap-1.5">
                       {isDone ? (
                         <CheckCircle2 size={15} className="text-emerald-400 flex-shrink-0" />
-                      ) : currentStage === 2 ? (
-                        <Loader2 size={15} className="text-cyan-400 animate-spin flex-shrink-0" />
+                      ) : isError || isCancelled ? (
+                        <XCircle size={15} className="text-amber-400 flex-shrink-0" />
                       ) : (
-                        <span className="w-2 h-2 rounded-full bg-slate-600 flex-shrink-0" />
+                        <span className="w-2 h-2 rounded-full bg-red-500 animate-ping flex-shrink-0" />
                       )}
-                      Tahap 2: AAC & Stream-copy Mux (85% - 100%)
+                      {isTerminal ? title : "Perekaman canvas + audio realtime"}
                     </span>
-                    <span className={`font-mono text-xs font-extrabold ${
-                      isDone ? "text-emerald-400" : currentStage === 2 ? "text-cyan-400" : "text-slate-500"
-                    }`}>
-                      {stage2Pct}%
+                    <span className={`font-mono text-xs font-extrabold ${accentTextClass}`}>
+                      {pct}%
                     </span>
                   </div>
                   <div className="w-full bg-slate-800 rounded-full h-2.5 overflow-hidden border border-white/10">
                     <div
                       className={`h-full rounded-full transition-all duration-300 ${
-                        isDone ? "bg-emerald-500" : "bg-gradient-to-r from-cyan-500 via-blue-500 to-indigo-500"
+                        isDone
+                          ? "bg-emerald-500"
+                          : isError || isCancelled
+                            ? "bg-amber-500"
+                            : "bg-gradient-to-r from-red-600 via-rose-500 to-pink-500"
                       }`}
-                      style={{ width: `${Math.max(0, stage2Pct)}%` }}
+                      style={{ width: `${Math.max(2, pct)}%` }}
                     />
                   </div>
-                  <div className="text-[10px] text-slate-400 mt-1">
-                    {currentStage === 1 && !isDone ? "Menunggu render frame selesai..." : "Menggabungkan H.264 dan AAC tanpa encode ulang video"}
+                  <div className="text-[10px] text-slate-400 mt-1 flex justify-between">
+                    <span>Efek preview direkam langsung ke WebM</span>
+                    <span className="font-mono text-cyan-400">
+                      {formatDuration(curMs / 1000)} / {formatDuration(totalMs / 1000)}
+                    </span>
                   </div>
                 </div>
-
               </div>
 
               {/* Cancel / Stop Render Button */}
-              <div className="pt-2 w-full flex justify-center">
-                <button
-                  onClick={() => {
-                    if (store.activeRenderJobId) {
-                      void cancelProjectExport(store.activeRenderJobId);
-                    }
-                    store.triggerCancelRecording();
-                  }}
-                  className="btn bg-red-600 hover:bg-red-700 active:scale-95 text-white font-bold text-xs px-6 py-3 rounded-xl shadow-xl flex items-center justify-center gap-2 transition-all border border-red-400/30 hover:border-red-400"
-                  title="Paksa Berhenti & Hentikan Render"
-                >
-                  <XCircle size={18} />
-                  <span>Batalkan & Hentikan Render</span>
-                </button>
-              </div>
+              {!isTerminal && (
+                <div className="pt-2 w-full flex justify-center">
+                  <button
+                    onClick={() => store.triggerCancelRecording()}
+                    className="btn bg-red-600 hover:bg-red-700 active:scale-95 text-white font-bold text-xs px-6 py-3 rounded-xl shadow-xl flex items-center justify-center gap-2 transition-all border border-red-400/30 hover:border-red-400"
+                    title="Batalkan perekaman WebM"
+                  >
+                    <XCircle size={18} />
+                    <span>Batalkan Perekaman</span>
+                  </button>
+                </div>
+              )}
 
             </div>
           </div>

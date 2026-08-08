@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState, useCallback } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
+import { join } from "@tauri-apps/api/path";
+import { open as openFile, remove } from "@tauri-apps/plugin-fs";
 import {
   Play,
   Pause,
@@ -16,13 +18,38 @@ import {
   Loader2,
 } from "lucide-react";
 import { useProjectStore } from "../../store/useProjectStore";
-import { initWebmRecording, appendWebmChunk, finishWebmRecording } from "../../lib/tauri";
 import { formatDuration, EQ_FREQUENCIES } from "../../types";
 import { resolutionSize, secondsToFrame } from "../../lib/render/timeline";
 import { renderFrame, type RenderAsset } from "../../lib/render/visualRenderer";
 import type { AudioFrameFeatures, OverlayDrawableFrame, OverlaySegment, RenderSnapshot } from "../../lib/render/types";
-import { buildAudioFeatureTimeline, mixAudioBufferToMono } from "../../lib/render/audioFeatures";
+import { mixAudioBufferToMono } from "../../lib/render/audioFeatures";
+import { getCachedAudioFeatureTimeline } from "../../lib/render/audioFeatureTimeline";
 import type { OverlayFrameProvider } from "../../lib/render/overlayFrames";
+import {
+  SerializedChunkWriter,
+  WEBM_AUDIO_BITRATE,
+  normalizeWebmFilename,
+  normalizeWebmFps,
+  selectWebmMimeType,
+  startRecorderThenPlayback,
+  webmVideoBitrate,
+} from "../../lib/render/mediaRecorderWebm";
+
+async function loadCanvasImage(path: string): Promise<HTMLImageElement> {
+  const response = await fetch(convertFileSrc(path));
+  if (!response.ok) throw new Error(`Gagal membaca image asset: ${path}`);
+  const objectUrl = URL.createObjectURL(await response.blob());
+  try {
+    return await new Promise<HTMLImageElement>((resolve, reject) => {
+      const image = new Image();
+      image.onload = () => resolve(image);
+      image.onerror = () => reject(new Error(`Gagal decode image asset: ${path}`));
+      image.src = objectUrl;
+    });
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
 
 export function PreviewPlayer() {
   const {
@@ -53,14 +80,19 @@ export function PreviewPlayer() {
   const videoOverlayRef = useRef<HTMLVideoElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const recordedChunksRef = useRef<Blob[]>([]);
   const isCancelledRef = useRef<boolean>(false);
+  const recordingAbortRef = useRef<AbortController | null>(null);
+  const activeChunkWriterRef = useRef<SerializedChunkWriter | null>(null);
+  const activeOutputPathRef = useRef<string | null>(null);
+  const recordingStreamRef = useRef<MediaStream | null>(null);
 
   // Web Audio API refs
   const audioCtxRef = useRef<AudioContext | null>(null);
   const sourceNodeRef = useRef<MediaElementAudioSourceNode | null>(null);
   const eqFiltersRef = useRef<Record<string, BiquadFilterNode>>({});
   const analyserRef = useRef<AnalyserNode | null>(null);
+  const audioCaptureDestinationRef = useRef<MediaStreamAudioDestinationNode | null>(null);
+  const monitorGainRef = useRef<GainNode | null>(null);
 
   // Loaded media refs for canvas drawing
   const bgImageRef = useRef<HTMLImageElement | null>(null);
@@ -68,6 +100,11 @@ export function PreviewPlayer() {
   const logoImageRef = useRef<HTMLImageElement | null>(null);
   const animFrameIdRef = useRef<number | null>(null);
   const deterministicFeaturesRef = useRef<AudioFrameFeatures[]>([]);
+  const deterministicFeaturesReadyRef = useRef<Promise<void>>(Promise.resolve());
+  const backgroundReadyRef = useRef<Promise<void>>(Promise.resolve());
+  const overlayGraphicReadyRef = useRef<Promise<void>>(Promise.resolve());
+  const logoReadyRef = useRef<Promise<void>>(Promise.resolve());
+  const overlayProviderReadyRef = useRef<Promise<void>>(Promise.resolve());
   const overlayProviderRef = useRef<OverlayFrameProvider | null>(null);
   const overlaySegmentsRef = useRef<OverlaySegment[]>([]);
   const overlayDecodedFrameRef = useRef<OverlayDrawableFrame | null>(null);
@@ -95,9 +132,13 @@ export function PreviewPlayer() {
   useEffect(() => {
     let cancelled = false;
     deterministicFeaturesRef.current = [];
-    if (tracks.length === 0) return;
-    const audioContext = new AudioContext();
-    void buildAudioFeatureTimeline(tracks, renderSettings.fps, async (path) => {
+    if (tracks.length === 0) {
+      deterministicFeaturesReadyRef.current = Promise.resolve();
+      return;
+    }
+    let audioContext: AudioContext | null = null;
+    const readiness = getCachedAudioFeatureTimeline(tracks, renderSettings.fps, async (path) => {
+      audioContext ??= new AudioContext();
       const response = await fetch(convertFileSrc(path));
       if (!response.ok) throw new Error(`Gagal membaca audio preview: ${path}`);
       const decoded = await audioContext.decodeAudioData(await response.arrayBuffer());
@@ -106,12 +147,14 @@ export function PreviewPlayer() {
       if (!cancelled) deterministicFeaturesRef.current = features;
     }).catch((error) => {
       console.warn("Deterministic preview analysis failed:", error);
+      throw error;
     }).finally(() => {
-      void audioContext.close().catch(() => {});
+      if (audioContext) void audioContext.close().catch(() => {});
     });
+    deterministicFeaturesReadyRef.current = readiness;
+    void readiness.catch(() => {});
     return () => {
       cancelled = true;
-      void audioContext.close().catch(() => {});
     };
   }, [tracks, renderSettings.fps]);
 
@@ -124,8 +167,11 @@ export function PreviewPlayer() {
     void overlayProviderRef.current?.close();
     overlayProviderRef.current = null;
     overlaySegmentsRef.current = [];
-    if (overlayVideos.length === 0 || totalPlaylistDuration <= 0) return;
-    void import("../../lib/render/overlayFrames").then(async ({
+    if (overlayVideos.length === 0 || totalPlaylistDuration <= 0) {
+      overlayProviderReadyRef.current = Promise.resolve();
+      return;
+    }
+    const readiness = import("../../lib/render/overlayFrames").then(async ({
       buildOverlaySegments,
       MediaBunnyOverlayFrameProvider,
     }) => {
@@ -133,7 +179,12 @@ export function PreviewPlayer() {
       if (cancelled) return;
       overlaySegmentsRef.current = segments;
       overlayProviderRef.current = new MediaBunnyOverlayFrameProvider(segments, convertFileSrc);
-    }).catch((error) => console.warn("Overlay preview decoder failed:", error));
+    }).catch((error) => {
+      console.warn("Overlay preview decoder failed:", error);
+      throw error;
+    });
+    overlayProviderReadyRef.current = readiness;
+    void readiness.catch(() => {});
     return () => {
       cancelled = true;
       overlayDecodedFrameRef.current?.close();
@@ -145,51 +196,57 @@ export function PreviewPlayer() {
 
   // Load background image
   useEffect(() => {
+    let cancelled = false;
     if (backgroundImage) {
-      const img = new Image();
-      img.src = convertFileSrc(backgroundImage);
-      img.onload = () => {
-        bgImageRef.current = img;
-      };
-      img.onerror = () => {
-        bgImageRef.current = null;
-      };
+      const readiness = loadCanvasImage(backgroundImage).then((img) => {
+        if (!cancelled) bgImageRef.current = img;
+      });
+      backgroundReadyRef.current = readiness;
+      void readiness.catch(() => {});
     } else {
       bgImageRef.current = null;
+      backgroundReadyRef.current = Promise.resolve();
     }
+    return () => {
+      cancelled = true;
+    };
   }, [backgroundImage]);
 
   // Load overlay graphic / text PNG image
   useEffect(() => {
+    let cancelled = false;
     const ovlImgPath = renderSettings.overlayImage;
     if (ovlImgPath) {
-      const img = new Image();
-      img.src = convertFileSrc(ovlImgPath);
-      img.onload = () => {
-        overlayGraphicRef.current = img;
-      };
-      img.onerror = () => {
-        overlayGraphicRef.current = null;
-      };
+      const readiness = loadCanvasImage(ovlImgPath).then((img) => {
+        if (!cancelled) overlayGraphicRef.current = img;
+      });
+      overlayGraphicReadyRef.current = readiness;
+      void readiness.catch(() => {});
     } else {
       overlayGraphicRef.current = null;
+      overlayGraphicReadyRef.current = Promise.resolve();
     }
+    return () => {
+      cancelled = true;
+    };
   }, [renderSettings.overlayImage]);
 
   // Load center logo image
   useEffect(() => {
+    let cancelled = false;
     if (centerLogo) {
-      const img = new Image();
-      img.src = convertFileSrc(centerLogo);
-      img.onload = () => {
-        logoImageRef.current = img;
-      };
-      img.onerror = () => {
-        logoImageRef.current = null;
-      };
+      const readiness = loadCanvasImage(centerLogo).then((img) => {
+        if (!cancelled) logoImageRef.current = img;
+      });
+      logoReadyRef.current = readiness;
+      void readiness.catch(() => {});
     } else {
       logoImageRef.current = null;
+      logoReadyRef.current = Promise.resolve();
     }
+    return () => {
+      cancelled = true;
+    };
   }, [centerLogo]);
 
   // Synchronize track index and safety bounds when tracks list changes (e.g. project load/reset/track deleted)
@@ -292,12 +349,20 @@ export function PreviewPlayer() {
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 512;
       lastNode.connect(analyser);
-      analyser.connect(ctx.destination);
+      const captureDestination = ctx.createMediaStreamDestination();
+      const monitorGain = ctx.createGain();
+      monitorGain.gain.value = isMuted ? 0 : volume;
+      analyser.connect(captureDestination);
+      analyser.connect(monitorGain);
+      monitorGain.connect(ctx.destination);
+      audioRef.current.volume = 1;
       analyserRef.current = analyser;
+      audioCaptureDestinationRef.current = captureDestination;
+      monitorGainRef.current = monitorGain;
     } catch (err) {
       console.warn("Web Audio API init error:", err);
     }
-  }, [eqBands]);
+  }, [eqBands, isMuted, volume]);
 
   // Update Web Audio EQ Filter gains dynamically when eqBands change
   useEffect(() => {
@@ -314,39 +379,40 @@ export function PreviewPlayer() {
   useEffect(() => {
     if (cancelRecordingSignal > 0 && isRecordingRender) {
       isCancelledRef.current = true;
-      if (mediaRecorderRef.current && mediaRecorderRef.current.state === "recording") {
+      recordingAbortRef.current?.abort();
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
         mediaRecorderRef.current.stop();
       }
       if (audioRef.current) {
         audioRef.current.pause();
       }
       setIsPlaying(false);
-      if (activeRenderJobId) {
-        updateJobProgress(activeRenderJobId, {
-          job_id: activeRenderJobId,
-          progress: 0,
-          status: "cancelled",
-          eta_seconds: 0,
-          current_time_ms: 0,
-          total_duration_ms: totalPlaylistDuration * 1000,
-          message: "Recording cancelled by user.",
-        });
-      }
-      stopRealtimeRecording();
     }
   }, [cancelRecordingSignal]);
 
   // Handle WebM Realtime Recording Lifecycle & Auto-Play from beginning
   useEffect(() => {
-    if (useProjectStore.getState().renderSettings.encoder === "webcodecs") return;
+    if (useProjectStore.getState().renderSettings.encoder !== "mediarecorder") return;
     if (!isRecordingRender || !activeRenderJobId) return;
     console.log("[REC] Recording lifecycle triggered. jobId:", activeRenderJobId);
 
     // Reset state
-    recordedChunksRef.current = [];
     isCancelledRef.current = false;
+    const abortController = new AbortController();
+    recordingAbortRef.current = abortController;
     setIsFinishingRecording(false);
     setCurrentTrackIndex(0);
+    setCurrentTime(0);
+    updateJobProgress(activeRenderJobId, {
+      job_id: activeRenderJobId,
+      progress: 0,
+      status: "rendering",
+      eta_seconds: totalPlaylistDuration,
+      current_time_ms: 0,
+      total_duration_ms: totalPlaylistDuration * 1000,
+      message: "Menyiapkan MediaRecorder WebM...",
+      stage: 1,
+    });
 
     // Initialize Web Audio API if needed
     if (!audioCtxRef.current) {
@@ -356,179 +422,227 @@ export function PreviewPlayer() {
       audioCtxRef.current.resume().catch(() => {});
     }
 
-    // Small delay to let React flush setCurrentTrackIndex(0) and load the audio src
-    const startTimer = setTimeout(async () => {
-      if (!canvasRef.current || !activeRenderJobId) {
-        console.error("[REC] Canvas ref or jobId is null, cannot start recording.");
-        return;
-      }
+    const startSession = async () => {
+      let writer: SerializedChunkWriter | null = null;
+      let outputPath: string | null = null;
+      let combinedStream: MediaStream | null = null;
+      let sessionError: unknown = null;
+      let finalized = false;
 
-      // Initialize WebM file on disk in Rust
-      try {
-        await initWebmRecording(activeRenderJobId);
-        console.log("[REC] WebM file initialized on disk in Rust.");
-      } catch (err) {
-        console.error("[REC] Failed to initialize WebM file in Rust:", err);
-      }
+      const finalizeSession = async (error?: unknown) => {
+        if (finalized) return;
+        finalized = true;
+        setIsFinishingRecording(true);
+        let finalError = error ?? sessionError;
 
-      // Reset audio to start & Auto-play
-      if (audioRef.current && tracks.length > 0) {
-        const srcUrl = convertFileSrc(tracks[0].path);
-        if (audioRef.current.src !== srcUrl) {
-          audioRef.current.src = srcUrl;
-          audioRef.current.load();
+        if (writer) {
+          try {
+            await writer.close();
+          } catch (writeError) {
+            finalError ??= writeError;
+          }
         }
-        audioRef.current.currentTime = 0;
-        audioRef.current.volume = isMuted ? 0 : volume;
-        audioRef.current.play().then(() => {
-          console.log("[REC] Audio playback started.");
-          setIsPlaying(true);
-          if (videoOverlayRef.current) videoOverlayRef.current.play().catch(() => {});
-        }).catch((err) => console.warn("[REC] Auto play warning:", err));
-      } else {
-        console.warn("[REC] No audio element or no tracks.");
-      }
 
-      // Capture Live Canvas Stream (60 FPS)
+        combinedStream?.getVideoTracks().forEach((track) => track.stop());
+        recordingStreamRef.current = null;
+        activeChunkWriterRef.current = null;
+        mediaRecorderRef.current = null;
+        recordingAbortRef.current = null;
+        audioRef.current?.pause();
+        videoOverlayRef.current?.pause();
+        setIsPlaying(false);
+
+        const cancelled = isCancelledRef.current;
+        if ((cancelled || finalError) && outputPath && writer) {
+          await remove(outputPath).catch((removeError) => {
+            console.warn("[REC] Gagal menghapus WebM parsial:", removeError);
+          });
+        }
+
+        updateJobProgress(activeRenderJobId, {
+          job_id: activeRenderJobId,
+          progress: cancelled || finalError ? 0 : 100,
+          status: cancelled ? "cancelled" : finalError ? "error" : "done",
+          eta_seconds: 0,
+          current_time_ms: cancelled || finalError ? 0 : totalPlaylistDuration * 1000,
+          total_duration_ms: totalPlaylistDuration * 1000,
+          message: cancelled
+            ? "Perekaman WebM dibatalkan."
+            : finalError
+              ? `MediaRecorder gagal: ${finalError instanceof Error ? finalError.message : String(finalError)}`
+              : "WebM selesai.",
+          stage: 1,
+        });
+
+        activeOutputPathRef.current = null;
+        setIsFinishingRecording(false);
+        stopRealtimeRecording();
+      };
+
+      // Capture the live canvas at the project FPS and write directly to WebM.
       try {
+        const abortPromise = new Promise<never>((_, reject) => {
+          abortController.signal.addEventListener("abort", () => {
+            reject(new DOMException("Perekaman dibatalkan.", "AbortError"));
+          }, { once: true });
+        });
+        await Promise.race([
+          Promise.all([
+            deterministicFeaturesReadyRef.current,
+            backgroundReadyRef.current,
+            overlayGraphicReadyRef.current,
+            logoReadyRef.current,
+            overlayProviderReadyRef.current,
+          ]),
+          abortPromise,
+        ]);
+        if (abortController.signal.aborted) {
+          throw new DOMException("Perekaman dibatalkan.", "AbortError");
+        }
+
+        const audio = audioRef.current;
+        const captureDestination = audioCaptureDestinationRef.current;
+        if (!audio || tracks.length === 0) throw new Error("Track audio tidak tersedia.");
+        if (!captureDestination) throw new Error("Web Audio capture belum siap.");
+        if (audioCtxRef.current?.state === "suspended") {
+          await audioCtxRef.current.resume();
+        }
+
+        const firstTrackUrl = convertFileSrc(tracks[0].path);
+        if (audio.src !== firstTrackUrl) {
+          audio.src = firstTrackUrl;
+          audio.load();
+        }
+        if (audio.readyState < HTMLMediaElement.HAVE_METADATA) {
+          await Promise.race([
+            new Promise<void>((resolve, reject) => {
+              audio.addEventListener("loadedmetadata", () => resolve(), { once: true });
+              audio.addEventListener("error", () => reject(new Error("Metadata audio gagal dimuat.")), { once: true });
+            }),
+            abortPromise,
+          ]);
+        }
+
+        outputPath = await join(
+          renderSettings.outputFolder,
+          normalizeWebmFilename(renderSettings.outputFilename),
+        );
+        const file = await openFile(outputPath, {
+          create: true,
+          write: true,
+          truncate: true,
+        });
+        writer = new SerializedChunkWriter(file);
+        activeChunkWriterRef.current = writer;
+        activeOutputPathRef.current = outputPath;
+
         const canvas = canvasRef.current;
-        const stream = canvas.captureStream(60);
+        if (!canvas) throw new Error("Canvas preview tidak tersedia.");
+        if (canvas.width <= 0 || canvas.height <= 0) {
+          throw new Error(`Ukuran canvas tidak valid: ${canvas.width}x${canvas.height}.`);
+        }
+        try {
+          const canvasContext = canvas.getContext("2d");
+          if (!canvasContext) throw new Error("2D context canvas tidak tersedia.");
+          canvasContext.getImageData(0, 0, 1, 1);
+        } catch (error) {
+          throw new Error(
+            "Canvas tidak origin-clean; asset visual masih dimuat sebagai cross-origin. "
+            + `Detail: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+        const captureFps = normalizeWebmFps(renderSettings.fps);
+        let canvasStream: MediaStream;
+        try {
+          canvasStream = canvas.captureStream(captureFps);
+        } catch (captureError) {
+          console.warn("[REC] captureStream(fps) gagal, mencoba tanpa FPS:", captureError);
+          try {
+            canvasStream = canvas.captureStream();
+          } catch (fallbackError) {
+            throw new Error(
+              "Canvas capture gagal. Pastikan canvas origin-clean dan WebView mendukung captureStream. "
+              + `Detail: ${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`,
+            );
+          }
+        }
+        combinedStream = new MediaStream([
+          ...canvasStream.getVideoTracks(),
+          ...captureDestination.stream.getAudioTracks(),
+        ]);
+        recordingStreamRef.current = combinedStream;
         console.log("[REC] Canvas stream captured.");
 
-        let mimeType = "video/webm;codecs=vp9";
-        if (!MediaRecorder.isTypeSupported(mimeType)) {
-          mimeType = "video/webm;codecs=vp8";
-          if (!MediaRecorder.isTypeSupported(mimeType)) {
-            mimeType = "video/webm";
-          }
-        }
+        const mimeType = selectWebmMimeType();
         console.log("[REC] Using mimeType:", mimeType);
 
-        const recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 12000000 });
+        const recorder = new MediaRecorder(combinedStream, {
+          mimeType,
+          videoBitsPerSecond: webmVideoBitrate(
+            renderSettings.resolution,
+            captureFps,
+          ),
+          audioBitsPerSecond: WEBM_AUDIO_BITRATE,
+        });
         mediaRecorderRef.current = recorder;
 
-        // Stream 1-second chunks in real-time directly to disk in Rust
-        recorder.ondataavailable = async (e) => {
-          if (e.data && e.data.size > 0 && activeRenderJobId) {
-            try {
-              const buffer = await e.data.arrayBuffer();
-              const chunkBytes = new Uint8Array(buffer);
-              await appendWebmChunk(activeRenderJobId, chunkBytes);
-            } catch (err) {
-              console.warn("[REC] Error streaming WebM chunk to Rust:", err);
-            }
+        // Stream ordered 1-second chunks directly to the final WebM file.
+        recorder.ondataavailable = (event) => {
+          if (event.data.size > 0 && writer) {
+            void writer.enqueue(event.data).catch((error) => {
+              sessionError ??= error;
+              if (recorder.state !== "inactive") recorder.stop();
+            });
           }
         };
 
-        recorder.onstop = async () => {
+        recorder.onstop = () => {
           console.log("[REC] MediaRecorder stopped. cancelled:", isCancelledRef.current);
-          if (isCancelledRef.current) {
-            recordedChunksRef.current = [];
-            setIsFinishingRecording(false);
-            stopRealtimeRecording();
-            return;
-          }
-          setIsFinishingRecording(true);
-          const jobId = activeRenderJobId;
-          try {
-            updateJobProgress(jobId, {
-              job_id: jobId,
-              progress: 100,
-              status: "rendering",
-              eta_seconds: 0,
-              current_time_ms: totalPlaylistDuration * 1000,
-              total_duration_ms: totalPlaylistDuration * 1000,
-              message: "Tahap 1/2 Selesai (100%). Memulai Tahap 2...",
-              stage: 1,
-            });
-
-            console.log("[REC] Calling finishWebmRecording in Rust...");
-            await finishWebmRecording(jobId, tracks, {
-              resolution: renderSettings.resolution,
-              encoder: renderSettings.encoder,
-              output_folder: renderSettings.outputFolder,
-              output_filename: renderSettings.outputFilename,
-              background_image: backgroundImage,
-              overlay_image: renderSettings.overlayImage || null,
-              overlay_image_x: renderSettings.overlayImageX ?? 50,
-              overlay_image_y: renderSettings.overlayImageY ?? 50,
-              overlay_image_scale: renderSettings.overlayImageScale ?? 100,
-              overlay_image_opacity: renderSettings.overlayImageOpacity ?? 100,
-              center_logo: centerLogo,
-              overlay_video: overlayVideos.length > 0 ? overlayVideos : null,
-              overlay_effect: renderSettings.overlayEffect,
-              overlay_effect_settings: {
-                type: renderSettings.overlayEffectSettings.type,
-                count: renderSettings.overlayEffectSettings.count,
-                speed: renderSettings.overlayEffectSettings.speed,
-                size: renderSettings.overlayEffectSettings.size,
-                opacity: renderSettings.overlayEffectSettings.opacity,
-                color: renderSettings.overlayEffectSettings.color,
-                react_to_beat: renderSettings.overlayEffectSettings.reactToBeat,
-              },
-              eq_bands: eqBands,
-              fast_mode: false,
-              fps: renderSettings.fps,
-              visualizer: renderSettings.visualizer,
-              visualizer_position: renderSettings.visualizerPosition,
-              visualizer_custom_x: renderSettings.visualizerCustomX,
-              visualizer_custom_y: renderSettings.visualizerCustomY,
-              visualizer_size: renderSettings.visualizerSize,
-              visualizer_color: renderSettings.visualizerColor,
-              ken_burns: renderSettings.kenBurns,
-              progress_bar: renderSettings.progressBar,
-              beat_effect: renderSettings.beatEffect.enabled ? {
-                enabled: true,
-                motion_style: renderSettings.beatEffect.motionStyle,
-                freq_band: renderSettings.beatEffect.freqBand,
-                rgb_split: renderSettings.beatEffect.rgbSplit,
-                zoom: renderSettings.beatEffect.zoom,
-                flash: renderSettings.beatEffect.flash,
-                shake: renderSettings.beatEffect.shake,
-                sensitivity: renderSettings.beatEffect.sensitivity,
-                intensity: renderSettings.beatEffect.intensity,
-                decay: renderSettings.beatEffect.decay,
-              } : null,
-            });
-            console.log("[REC] finishWebmRecording completed successfully.");
-          } catch (err: any) {
-            console.error("[REC] Failed to finish WebM recording:", err);
-            updateJobProgress(jobId, {
-              job_id: jobId,
-              progress: 0,
-              status: "error",
-              eta_seconds: 0,
-              current_time_ms: 0,
-              total_duration_ms: totalPlaylistDuration * 1000,
-              message: String(err?.message || err || "Recording save failed"),
-            });
-          } finally {
-            setIsFinishingRecording(false);
-            stopRealtimeRecording();
-          }
+          void finalizeSession();
         };
 
-        recorder.start(1000);
+        recorder.onerror = (event) => {
+          sessionError ??= (event as Event & { error?: DOMException }).error
+            ?? new Error("MediaRecorder mengalami error.");
+          if (recorder.state !== "inactive") recorder.stop();
+        };
+
+        await startRecorderThenPlayback(recorder, async () => {
+          if (abortController.signal.aborted) {
+            throw new DOMException("Perekaman dibatalkan.", "AbortError");
+          }
+          audio.currentTime = 0;
+          audio.volume = 1;
+          await audio.play();
+          setIsPlaying(true);
+          if (videoOverlayRef.current) {
+            await videoOverlayRef.current.play().catch(() => {});
+          }
+        });
         console.log("[REC] MediaRecorder started with 1000ms timeslice chunking.");
       } catch (err) {
         console.error("[REC] Failed to start MediaRecorder:", err);
-        // DON'T call stopRealtimeRecording() here — keep the popup open
-        // so user can see the error and cancel manually
-        if (activeRenderJobId) {
-          updateJobProgress(activeRenderJobId, {
-            job_id: activeRenderJobId,
-            progress: 0,
-            status: "error",
-            eta_seconds: 0,
-            current_time_ms: 0,
-            total_duration_ms: totalPlaylistDuration * 1000,
-            message: `MediaRecorder gagal: ${String(err)}`,
-          });
+        sessionError = err;
+        const activeRecorder = mediaRecorderRef.current;
+        if (activeRecorder && activeRecorder.state !== "inactive") {
+          activeRecorder.stop();
+        } else {
+          await finalizeSession(err);
         }
       }
-    }, 150); // 150ms delay to allow React to flush state and load audio
+    };
 
-    return () => clearTimeout(startTimer);
+    const startTimer = window.setTimeout(() => {
+      void startSession();
+    }, 0);
+    return () => {
+      window.clearTimeout(startTimer);
+      abortController.abort();
+      const activeRecorder = mediaRecorderRef.current;
+      if (activeRecorder && activeRecorder.state !== "inactive") {
+        activeRecorder.stop();
+      }
+    };
   }, [isRecordingRender]);
 
   // Track completion & playlist end auto-stop
@@ -569,7 +683,15 @@ export function PreviewPlayer() {
       if (videoOverlayRef.current) videoOverlayRef.current.pause();
       setIsPlaying(false);
     } else {
-      audioRef.current.volume = isMuted ? 0 : volume;
+      if (monitorGainRef.current && audioCtxRef.current) {
+        monitorGainRef.current.gain.setValueAtTime(
+          isMuted ? 0 : volume,
+          audioCtxRef.current.currentTime,
+        );
+        audioRef.current.volume = 1;
+      } else {
+        audioRef.current.volume = isMuted ? 0 : volume;
+      }
       audioRef.current
         .play()
         .then(() => {
@@ -617,7 +739,12 @@ export function PreviewPlayer() {
   const handleVolumeChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const val = parseFloat(e.target.value);
     setVolume(val);
-    if (audioRef.current) {
+    if (monitorGainRef.current && audioCtxRef.current) {
+      monitorGainRef.current.gain.setValueAtTime(
+        isMuted ? 0 : val,
+        audioCtxRef.current.currentTime,
+      );
+    } else if (audioRef.current) {
       audioRef.current.volume = isMuted ? 0 : val;
     }
   };
@@ -625,7 +752,12 @@ export function PreviewPlayer() {
   const toggleMute = () => {
     const nextMute = !isMuted;
     setIsMuted(nextMute);
-    if (audioRef.current) {
+    if (monitorGainRef.current && audioCtxRef.current) {
+      monitorGainRef.current.gain.setValueAtTime(
+        nextMute ? 0 : volume,
+        audioCtxRef.current.currentTime,
+      );
+    } else if (audioRef.current) {
       audioRef.current.volume = nextMute ? 0 : volume;
     }
   };
@@ -648,8 +780,15 @@ export function PreviewPlayer() {
     if (!ctx) return;
 
     let startTime = performance.now();
+    let lastRenderedAt = Number.NEGATIVE_INFINITY;
+    const frameIntervalMs = 1000 / normalizeWebmFps(renderSettings.fps);
 
     const render = (timestamp: number) => {
+      if (timestamp - lastRenderedAt < frameIntervalMs - 0.5) {
+        animFrameIdRef.current = requestAnimationFrame(render);
+        return;
+      }
+      lastRenderedAt = timestamp;
       if (typeof renderFrame === "function") {
       const liveSpectrum = new Uint8Array(64);
       const liveWaveform = new Uint8Array(256);
@@ -713,7 +852,10 @@ export function PreviewPlayer() {
         high,
         beatEnvelope: beatPulseRef.current,
       };
-      const previewFrameIndex = secondsToFrame(overallCurrentTime, renderSettings.fps);
+      const renderTimelineTime = isPlaying && audioRef.current
+        ? trackStartTimeOffset + audioRef.current.currentTime
+        : overallCurrentTime;
+      const previewFrameIndex = secondsToFrame(renderTimelineTime, renderSettings.fps);
       const deterministicFeatures = deterministicFeaturesRef.current[previewFrameIndex] ?? features;
       const snapshot: RenderSnapshot = {
         jobId: "preview",
@@ -734,7 +876,7 @@ export function PreviewPlayer() {
         && requestedOverlayFrameRef.current !== previewFrameIndex
       ) {
         requestedOverlayFrameRef.current = previewFrameIndex;
-        void overlayProviderRef.current.getFrame(overallCurrentTime).then((frame) => {
+        void overlayProviderRef.current.getFrame(renderTimelineTime).then((frame) => {
           if (requestedOverlayFrameRef.current !== previewFrameIndex) {
             frame?.close();
             return;
@@ -1404,6 +1546,7 @@ export function PreviewPlayer() {
     tracks,
     overlayVideos.length,
     overallCurrentTime,
+    trackStartTimeOffset,
     totalPlaylistDuration,
   ]);
 
@@ -1419,37 +1562,25 @@ export function PreviewPlayer() {
         onTimeUpdate={() => {
           if (audioRef.current) {
             const cur = audioRef.current.currentTime;
-            const dur = audioRef.current.duration;
             setCurrentTime(cur);
             if (
-              useProjectStore.getState().renderSettings.encoder !== "webcodecs"
+              useProjectStore.getState().renderSettings.encoder === "mediarecorder"
               && isRecordingRender
               && activeRenderJobId
               && totalPlaylistDuration > 0
             ) {
               const overall = trackStartTimeOffset + cur;
-              const pct = Math.min(100, Math.floor((overall / totalPlaylistDuration) * 100));
+              const pct = Math.min(99.9, (overall / totalPlaylistDuration) * 100);
               updateJobProgress(activeRenderJobId, {
                 job_id: activeRenderJobId,
                 progress: pct,
                 status: "rendering",
-                eta_seconds: Math.max(0, totalPlaylistDuration - overall),
+                eta_seconds: Math.max(0, Math.ceil(totalPlaylistDuration - overall)),
                 current_time_ms: overall * 1000,
                 total_duration_ms: totalPlaylistDuration * 1000,
-                message: `Tahap 1/2: Perekaman Layar Live Canvas (${pct}%)...`,
+                message: `Merekam WebM realtime (${pct.toFixed(1)}%)...`,
                 stage: 1,
               });
-
-              // Safety check: If last track reaches near end during recording, invoke handleAudioEnded
-              if (
-                currentTrackIndex === tracks.length - 1 &&
-                dur > 0 &&
-                cur >= dur - 0.15 &&
-                mediaRecorderRef.current?.state === "recording"
-              ) {
-                console.log("[REC] Safety trigger: Audio near end on last track. Finishing recording...");
-                handleAudioEnded();
-              }
             }
           }
         }}
@@ -1463,8 +1594,9 @@ export function PreviewPlayer() {
         }}
         onPause={() => {
           if (
-            useProjectStore.getState().renderSettings.encoder !== "webcodecs"
+            useProjectStore.getState().renderSettings.encoder === "mediarecorder"
             && isRecordingRender
+            && mediaRecorderRef.current?.state === "recording"
             && audioRef.current
           ) {
             const isNearEnd =
@@ -1495,14 +1627,14 @@ export function PreviewPlayer() {
           <div className="absolute inset-0 bg-black/75 backdrop-blur-md z-30 flex flex-col items-center justify-center gap-3 text-white p-6 border-2 border-red-500/60 rounded-lg pointer-events-auto">
             <div className="flex items-center gap-2 bg-red-600 text-white font-bold px-4 py-1.5 rounded-full text-xs shadow-xl uppercase tracking-wider animate-pulse">
               <span className="w-2.5 h-2.5 rounded-full bg-white animate-ping" />
-              <Video size={14} /> Rendering H.264 via MediaBunny (Locked)
+              <Video size={14} /> Recording WebM via MediaRecorder (Locked)
             </div>
             <div className="flex items-center gap-2 text-sm text-slate-200 font-medium bg-black/50 px-4 py-2 rounded-lg border border-white/10">
               <Lock size={16} className="text-amber-400" /> Snapshot project dikunci agar hasil export tetap sama dengan preview.
             </div>
             {isFinishingRecording && (
               <div className="flex items-center gap-2 text-xs text-cyan-300 bg-cyan-950/90 px-3.5 py-1.5 rounded-md border border-cyan-500/40 animate-bounce shadow-lg">
-                <Loader2 size={14} className="animate-spin" /> Memproses output MP4...
+                <Loader2 size={14} className="animate-spin" /> Menyimpan output WebM...
               </div>
             )}
           </div>
