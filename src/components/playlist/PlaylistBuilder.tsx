@@ -21,8 +21,24 @@ import {
   Clock,
 } from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
+import { convertFileSrc } from "@tauri-apps/api/core";
 import { useProjectStore } from "../../store/useProjectStore";
 import { importAudioFiles, scanMusicFolder } from "../../lib/tauri";
+
+const probeAudioDuration = (path: string): Promise<number> => {
+  return new Promise((resolve) => {
+    const audio = new Audio();
+    audio.src = convertFileSrc(path);
+    audio.onloadedmetadata = () => {
+      if (audio.duration && isFinite(audio.duration) && audio.duration > 0) {
+        resolve(audio.duration);
+      } else {
+        resolve(0);
+      }
+    };
+    audio.onerror = () => resolve(0);
+  });
+};
 import { TrackItem } from "./TrackItem";
 import { formatDuration } from "../../types";
 
@@ -58,8 +74,14 @@ export function PlaylistBuilder() {
 
       if (selected && Array.isArray(selected) && selected.length > 0) {
         const paths = selected.map((s) => (typeof s === "string" ? s : s));
-        const newTracks = await importAudioFiles(paths as string[]);
-        addTracks(newTracks);
+        const rawTracks = await importAudioFiles(paths as string[]);
+        const probedTracks = await Promise.all(
+          rawTracks.map(async (t) => {
+            const realDur = await probeAudioDuration(t.path);
+            return realDur > 0 ? { ...t, duration: realDur } : t;
+          })
+        );
+        addTracks(probedTracks);
       }
     } catch (err) {
       console.error("Import failed:", err);
@@ -77,8 +99,14 @@ export function PlaylistBuilder() {
       });
 
       if (selected && typeof selected === "string") {
-        const newTracks = await scanMusicFolder(selected);
-        addTracks(newTracks);
+        const rawTracks = await scanMusicFolder(selected);
+        const probedTracks = await Promise.all(
+          rawTracks.map(async (t) => {
+            const realDur = await probeAudioDuration(t.path);
+            return realDur > 0 ? { ...t, duration: realDur } : t;
+          })
+        );
+        addTracks(probedTracks);
       }
     } catch (err) {
       console.error("Folder import failed:", err);

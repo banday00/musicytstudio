@@ -11,9 +11,18 @@ import {
   Eye,
   Headphones,
   Activity,
+  Lock,
+  Video,
+  Loader2,
 } from "lucide-react";
 import { useProjectStore } from "../../store/useProjectStore";
+import { initWebmRecording, appendWebmChunk, finishWebmRecording } from "../../lib/tauri";
 import { formatDuration, EQ_FREQUENCIES } from "../../types";
+import { resolutionSize, secondsToFrame } from "../../lib/render/timeline";
+import { renderFrame, type RenderAsset } from "../../lib/render/visualRenderer";
+import type { AudioFrameFeatures, OverlayDrawableFrame, OverlaySegment, RenderSnapshot } from "../../lib/render/types";
+import { buildAudioFeatureTimeline, mixAudioBufferToMono } from "../../lib/render/audioFeatures";
+import type { OverlayFrameProvider } from "../../lib/render/overlayFrames";
 
 export function PreviewPlayer() {
   const {
@@ -23,6 +32,13 @@ export function PreviewPlayer() {
     overlayVideos,
     renderSettings,
     eqBands,
+    visualSeed,
+    isRecordingRender,
+    activeRenderJobId,
+    cancelRecordingSignal,
+    stopRealtimeRecording,
+    updateJobProgress,
+    updateTrackDuration,
   } = useProjectStore();
 
   const [currentTrackIndex, setCurrentTrackIndex] = useState(0);
@@ -30,11 +46,15 @@ export function PreviewPlayer() {
   const [currentTime, setCurrentTime] = useState(0);
   const [volume, setVolume] = useState(0.8);
   const [isMuted, setIsMuted] = useState(false);
+  const [isFinishingRecording, setIsFinishingRecording] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const videoOverlayRef = useRef<HTMLVideoElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
+  const isCancelledRef = useRef<boolean>(false);
 
   // Web Audio API refs
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -44,8 +64,14 @@ export function PreviewPlayer() {
 
   // Loaded media refs for canvas drawing
   const bgImageRef = useRef<HTMLImageElement | null>(null);
+  const overlayGraphicRef = useRef<HTMLImageElement | null>(null);
   const logoImageRef = useRef<HTMLImageElement | null>(null);
   const animFrameIdRef = useRef<number | null>(null);
+  const deterministicFeaturesRef = useRef<AudioFrameFeatures[]>([]);
+  const overlayProviderRef = useRef<OverlayFrameProvider | null>(null);
+  const overlaySegmentsRef = useRef<OverlaySegment[]>([]);
+  const overlayDecodedFrameRef = useRef<OverlayDrawableFrame | null>(null);
+  const requestedOverlayFrameRef = useRef<number>(-1);
 
   // Beat effect simulation state & onset detection refs for canvas
   const beatPulseRef = useRef<number>(0);
@@ -63,6 +89,59 @@ export function PreviewPlayer() {
     .reduce((acc, t) => acc + t.duration, 0);
 
   const overallCurrentTime = trackStartTimeOffset + currentTime;
+  const previewSize = resolutionSize(renderSettings.resolution);
+
+  // Preview uses the same deterministic PCM analysis as export.
+  useEffect(() => {
+    let cancelled = false;
+    deterministicFeaturesRef.current = [];
+    if (tracks.length === 0) return;
+    const audioContext = new AudioContext();
+    void buildAudioFeatureTimeline(tracks, renderSettings.fps, async (path) => {
+      const response = await fetch(convertFileSrc(path));
+      if (!response.ok) throw new Error(`Gagal membaca audio preview: ${path}`);
+      const decoded = await audioContext.decodeAudioData(await response.arrayBuffer());
+      return { samples: mixAudioBufferToMono(decoded), sampleRate: decoded.sampleRate };
+    }).then((features) => {
+      if (!cancelled) deterministicFeaturesRef.current = features;
+    }).catch((error) => {
+      console.warn("Deterministic preview analysis failed:", error);
+    }).finally(() => {
+      void audioContext.close().catch(() => {});
+    });
+    return () => {
+      cancelled = true;
+      void audioContext.close().catch(() => {});
+    };
+  }, [tracks, renderSettings.fps]);
+
+  // Decode overlay video at composition timestamps through the same MediaBunny provider as export.
+  useEffect(() => {
+    let cancelled = false;
+    requestedOverlayFrameRef.current = -1;
+    overlayDecodedFrameRef.current?.close();
+    overlayDecodedFrameRef.current = null;
+    void overlayProviderRef.current?.close();
+    overlayProviderRef.current = null;
+    overlaySegmentsRef.current = [];
+    if (overlayVideos.length === 0 || totalPlaylistDuration <= 0) return;
+    void import("../../lib/render/overlayFrames").then(async ({
+      buildOverlaySegments,
+      MediaBunnyOverlayFrameProvider,
+    }) => {
+      const segments = await buildOverlaySegments(overlayVideos, totalPlaylistDuration, convertFileSrc);
+      if (cancelled) return;
+      overlaySegmentsRef.current = segments;
+      overlayProviderRef.current = new MediaBunnyOverlayFrameProvider(segments, convertFileSrc);
+    }).catch((error) => console.warn("Overlay preview decoder failed:", error));
+    return () => {
+      cancelled = true;
+      overlayDecodedFrameRef.current?.close();
+      overlayDecodedFrameRef.current = null;
+      void overlayProviderRef.current?.close();
+      overlayProviderRef.current = null;
+    };
+  }, [overlayVideos, totalPlaylistDuration]);
 
   // Load background image
   useEffect(() => {
@@ -79,6 +158,23 @@ export function PreviewPlayer() {
       bgImageRef.current = null;
     }
   }, [backgroundImage]);
+
+  // Load overlay graphic / text PNG image
+  useEffect(() => {
+    const ovlImgPath = renderSettings.overlayImage;
+    if (ovlImgPath) {
+      const img = new Image();
+      img.src = convertFileSrc(ovlImgPath);
+      img.onload = () => {
+        overlayGraphicRef.current = img;
+      };
+      img.onerror = () => {
+        overlayGraphicRef.current = null;
+      };
+    } else {
+      overlayGraphicRef.current = null;
+    }
+  }, [renderSettings.overlayImage]);
 
   // Load center logo image
   useEffect(() => {
@@ -214,8 +310,251 @@ export function PreviewPlayer() {
     });
   }, [eqBands]);
 
-  // Playback Control Handlers
+  // Handle cancel signal from Modal or Queue
+  useEffect(() => {
+    if (cancelRecordingSignal > 0 && isRecordingRender) {
+      isCancelledRef.current = true;
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state === "recording") {
+        mediaRecorderRef.current.stop();
+      }
+      if (audioRef.current) {
+        audioRef.current.pause();
+      }
+      setIsPlaying(false);
+      if (activeRenderJobId) {
+        updateJobProgress(activeRenderJobId, {
+          job_id: activeRenderJobId,
+          progress: 0,
+          status: "cancelled",
+          eta_seconds: 0,
+          current_time_ms: 0,
+          total_duration_ms: totalPlaylistDuration * 1000,
+          message: "Recording cancelled by user.",
+        });
+      }
+      stopRealtimeRecording();
+    }
+  }, [cancelRecordingSignal]);
+
+  // Handle WebM Realtime Recording Lifecycle & Auto-Play from beginning
+  useEffect(() => {
+    if (useProjectStore.getState().renderSettings.encoder === "webcodecs") return;
+    if (!isRecordingRender || !activeRenderJobId) return;
+    console.log("[REC] Recording lifecycle triggered. jobId:", activeRenderJobId);
+
+    // Reset state
+    recordedChunksRef.current = [];
+    isCancelledRef.current = false;
+    setIsFinishingRecording(false);
+    setCurrentTrackIndex(0);
+
+    // Initialize Web Audio API if needed
+    if (!audioCtxRef.current) {
+      initWebAudio();
+    }
+    if (audioCtxRef.current && audioCtxRef.current.state === "suspended") {
+      audioCtxRef.current.resume().catch(() => {});
+    }
+
+    // Small delay to let React flush setCurrentTrackIndex(0) and load the audio src
+    const startTimer = setTimeout(async () => {
+      if (!canvasRef.current || !activeRenderJobId) {
+        console.error("[REC] Canvas ref or jobId is null, cannot start recording.");
+        return;
+      }
+
+      // Initialize WebM file on disk in Rust
+      try {
+        await initWebmRecording(activeRenderJobId);
+        console.log("[REC] WebM file initialized on disk in Rust.");
+      } catch (err) {
+        console.error("[REC] Failed to initialize WebM file in Rust:", err);
+      }
+
+      // Reset audio to start & Auto-play
+      if (audioRef.current && tracks.length > 0) {
+        const srcUrl = convertFileSrc(tracks[0].path);
+        if (audioRef.current.src !== srcUrl) {
+          audioRef.current.src = srcUrl;
+          audioRef.current.load();
+        }
+        audioRef.current.currentTime = 0;
+        audioRef.current.volume = isMuted ? 0 : volume;
+        audioRef.current.play().then(() => {
+          console.log("[REC] Audio playback started.");
+          setIsPlaying(true);
+          if (videoOverlayRef.current) videoOverlayRef.current.play().catch(() => {});
+        }).catch((err) => console.warn("[REC] Auto play warning:", err));
+      } else {
+        console.warn("[REC] No audio element or no tracks.");
+      }
+
+      // Capture Live Canvas Stream (60 FPS)
+      try {
+        const canvas = canvasRef.current;
+        const stream = canvas.captureStream(60);
+        console.log("[REC] Canvas stream captured.");
+
+        let mimeType = "video/webm;codecs=vp9";
+        if (!MediaRecorder.isTypeSupported(mimeType)) {
+          mimeType = "video/webm;codecs=vp8";
+          if (!MediaRecorder.isTypeSupported(mimeType)) {
+            mimeType = "video/webm";
+          }
+        }
+        console.log("[REC] Using mimeType:", mimeType);
+
+        const recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 12000000 });
+        mediaRecorderRef.current = recorder;
+
+        // Stream 1-second chunks in real-time directly to disk in Rust
+        recorder.ondataavailable = async (e) => {
+          if (e.data && e.data.size > 0 && activeRenderJobId) {
+            try {
+              const buffer = await e.data.arrayBuffer();
+              const chunkBytes = new Uint8Array(buffer);
+              await appendWebmChunk(activeRenderJobId, chunkBytes);
+            } catch (err) {
+              console.warn("[REC] Error streaming WebM chunk to Rust:", err);
+            }
+          }
+        };
+
+        recorder.onstop = async () => {
+          console.log("[REC] MediaRecorder stopped. cancelled:", isCancelledRef.current);
+          if (isCancelledRef.current) {
+            recordedChunksRef.current = [];
+            setIsFinishingRecording(false);
+            stopRealtimeRecording();
+            return;
+          }
+          setIsFinishingRecording(true);
+          const jobId = activeRenderJobId;
+          try {
+            updateJobProgress(jobId, {
+              job_id: jobId,
+              progress: 100,
+              status: "rendering",
+              eta_seconds: 0,
+              current_time_ms: totalPlaylistDuration * 1000,
+              total_duration_ms: totalPlaylistDuration * 1000,
+              message: "Tahap 1/2 Selesai (100%). Memulai Tahap 2...",
+              stage: 1,
+            });
+
+            console.log("[REC] Calling finishWebmRecording in Rust...");
+            await finishWebmRecording(jobId, tracks, {
+              resolution: renderSettings.resolution,
+              encoder: renderSettings.encoder,
+              output_folder: renderSettings.outputFolder,
+              output_filename: renderSettings.outputFilename,
+              background_image: backgroundImage,
+              overlay_image: renderSettings.overlayImage || null,
+              overlay_image_x: renderSettings.overlayImageX ?? 50,
+              overlay_image_y: renderSettings.overlayImageY ?? 50,
+              overlay_image_scale: renderSettings.overlayImageScale ?? 100,
+              overlay_image_opacity: renderSettings.overlayImageOpacity ?? 100,
+              center_logo: centerLogo,
+              overlay_video: overlayVideos.length > 0 ? overlayVideos : null,
+              overlay_effect: renderSettings.overlayEffect,
+              overlay_effect_settings: {
+                type: renderSettings.overlayEffectSettings.type,
+                count: renderSettings.overlayEffectSettings.count,
+                speed: renderSettings.overlayEffectSettings.speed,
+                size: renderSettings.overlayEffectSettings.size,
+                opacity: renderSettings.overlayEffectSettings.opacity,
+                color: renderSettings.overlayEffectSettings.color,
+                react_to_beat: renderSettings.overlayEffectSettings.reactToBeat,
+              },
+              eq_bands: eqBands,
+              fast_mode: false,
+              fps: renderSettings.fps,
+              visualizer: renderSettings.visualizer,
+              visualizer_position: renderSettings.visualizerPosition,
+              visualizer_custom_x: renderSettings.visualizerCustomX,
+              visualizer_custom_y: renderSettings.visualizerCustomY,
+              visualizer_size: renderSettings.visualizerSize,
+              visualizer_color: renderSettings.visualizerColor,
+              ken_burns: renderSettings.kenBurns,
+              progress_bar: renderSettings.progressBar,
+              beat_effect: renderSettings.beatEffect.enabled ? {
+                enabled: true,
+                motion_style: renderSettings.beatEffect.motionStyle,
+                freq_band: renderSettings.beatEffect.freqBand,
+                rgb_split: renderSettings.beatEffect.rgbSplit,
+                zoom: renderSettings.beatEffect.zoom,
+                flash: renderSettings.beatEffect.flash,
+                shake: renderSettings.beatEffect.shake,
+                sensitivity: renderSettings.beatEffect.sensitivity,
+                intensity: renderSettings.beatEffect.intensity,
+                decay: renderSettings.beatEffect.decay,
+              } : null,
+            });
+            console.log("[REC] finishWebmRecording completed successfully.");
+          } catch (err: any) {
+            console.error("[REC] Failed to finish WebM recording:", err);
+            updateJobProgress(jobId, {
+              job_id: jobId,
+              progress: 0,
+              status: "error",
+              eta_seconds: 0,
+              current_time_ms: 0,
+              total_duration_ms: totalPlaylistDuration * 1000,
+              message: String(err?.message || err || "Recording save failed"),
+            });
+          } finally {
+            setIsFinishingRecording(false);
+            stopRealtimeRecording();
+          }
+        };
+
+        recorder.start(1000);
+        console.log("[REC] MediaRecorder started with 1000ms timeslice chunking.");
+      } catch (err) {
+        console.error("[REC] Failed to start MediaRecorder:", err);
+        // DON'T call stopRealtimeRecording() here — keep the popup open
+        // so user can see the error and cancel manually
+        if (activeRenderJobId) {
+          updateJobProgress(activeRenderJobId, {
+            job_id: activeRenderJobId,
+            progress: 0,
+            status: "error",
+            eta_seconds: 0,
+            current_time_ms: 0,
+            total_duration_ms: totalPlaylistDuration * 1000,
+            message: `MediaRecorder gagal: ${String(err)}`,
+          });
+        }
+      }
+    }, 150); // 150ms delay to allow React to flush state and load audio
+
+    return () => clearTimeout(startTimer);
+  }, [isRecordingRender]);
+
+  // Track completion & playlist end auto-stop
+  const handleAudioEnded = useCallback(() => {
+    console.log(`[REC] handleAudioEnded called. currentTrackIndex: ${currentTrackIndex}/${tracks.length - 1}`);
+    if (currentTrackIndex < tracks.length - 1) {
+      console.log(`[REC] Moving to next track: ${currentTrackIndex + 1}`);
+      setCurrentTrackIndex((prev) => prev + 1);
+    } else {
+      console.log("[REC] Last track finished playing! Stopping MediaRecorder...");
+      setIsPlaying(false);
+      if (videoOverlayRef.current) videoOverlayRef.current.pause();
+      if (audioRef.current) audioRef.current.pause();
+
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state === "recording") {
+        console.log("[REC] Calling mediaRecorder.stop()...");
+        mediaRecorderRef.current.stop();
+      } else {
+        console.warn("[REC] mediaRecorder not in recording state:", mediaRecorderRef.current?.state);
+      }
+    }
+  }, [currentTrackIndex, tracks.length]);
+
+  // Playback Control Handlers (Locked during recording)
   const handlePlayPause = async () => {
+    if (isRecordingRender) return; // Locked during rendering
     if (!audioRef.current || tracks.length === 0) return;
 
     if (!audioCtxRef.current) {
@@ -242,12 +581,14 @@ export function PreviewPlayer() {
   };
 
   const handleNextTrack = () => {
+    if (isRecordingRender) return; // Locked during rendering
     if (currentTrackIndex < tracks.length - 1) {
       setCurrentTrackIndex((prev) => prev + 1);
     }
   };
 
   const handlePrevTrack = () => {
+    if (isRecordingRender) return; // Locked during rendering
     if (currentTrackIndex > 0) {
       setCurrentTrackIndex((prev) => prev - 1);
     }
@@ -298,7 +639,7 @@ export function PreviewPlayer() {
     }
   };
 
-  // Canvas Render Loop (60 FPS)
+  // Shared deterministic canvas renderer used by both preview and export.
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -309,6 +650,114 @@ export function PreviewPlayer() {
     let startTime = performance.now();
 
     const render = (timestamp: number) => {
+      if (typeof renderFrame === "function") {
+      const liveSpectrum = new Uint8Array(64);
+      const liveWaveform = new Uint8Array(256);
+      liveWaveform.fill(128);
+
+      if (isPlaying && audioRef.current && !audioCtxRef.current) {
+        initWebAudio();
+      }
+      if (isPlaying && audioCtxRef.current?.state === "suspended") {
+        audioCtxRef.current.resume().catch(() => {});
+      }
+
+      if (analyserRef.current) {
+        const analyserSpectrum = new Uint8Array(analyserRef.current.frequencyBinCount);
+        const analyserWaveform = new Uint8Array(analyserRef.current.fftSize);
+        analyserRef.current.getByteFrequencyData(analyserSpectrum);
+        analyserRef.current.getByteTimeDomainData(analyserWaveform);
+        for (let index = 0; index < liveSpectrum.length; index += 1) {
+          liveSpectrum[index] = analyserSpectrum[Math.min(analyserSpectrum.length - 1, index * 2)] ?? 0;
+        }
+        for (let index = 0; index < liveWaveform.length; index += 1) {
+          liveWaveform[index] = analyserWaveform[Math.floor(index * analyserWaveform.length / liveWaveform.length)] ?? 128;
+        }
+      }
+
+      const averageBand = (start: number, end: number) => {
+        let total = 0;
+        for (let index = start; index < end; index += 1) total += liveSpectrum[index] ?? 0;
+        return total / Math.max(1, end - start) / 255;
+      };
+      const bass = averageBand(0, 8);
+      const mid = averageBand(8, 32);
+      const high = averageBand(32, 64);
+      const beatConfig = renderSettings.beatEffect;
+      const selectedEnergy = beatConfig.freqBand === "high"
+        ? high
+        : beatConfig.freqBand === "all"
+          ? bass * 0.7 + mid * 0.5
+          : bass;
+      const delta = selectedEnergy - prevBassEnergyRef.current;
+      prevBassEnergyRef.current = selectedEnergy;
+      const onsetThreshold = 0.02 + beatConfig.sensitivity * 0.08;
+      if (
+        isPlaying
+        && delta > onsetThreshold
+        && selectedEnergy > 0.04
+        && timestamp - lastBeatTimeRef.current > 70
+      ) {
+        lastBeatTimeRef.current = timestamp;
+        beatPulseRef.current = Math.min(1, beatPulseRef.current + 0.95);
+      }
+      const decayRate = 0.94 - (beatConfig.decay / 20) * 0.14;
+      beatPulseRef.current *= decayRate;
+      if (beatPulseRef.current < 0.005) beatPulseRef.current = 0;
+
+      const features: AudioFrameFeatures = {
+        spectrum: liveSpectrum,
+        waveform: liveWaveform,
+        bass,
+        mid,
+        high,
+        beatEnvelope: beatPulseRef.current,
+      };
+      const previewFrameIndex = secondsToFrame(overallCurrentTime, renderSettings.fps);
+      const deterministicFeatures = deterministicFeaturesRef.current[previewFrameIndex] ?? features;
+      const snapshot: RenderSnapshot = {
+        jobId: "preview",
+        visualSeed,
+        width: canvas.width,
+        height: canvas.height,
+        fps: renderSettings.fps,
+        duration: totalPlaylistDuration,
+        tracks,
+        settings: renderSettings,
+        overlaySegments: overlaySegmentsRef.current,
+      };
+      const asAsset = (image: HTMLImageElement | null): RenderAsset | null => image
+        ? { source: image, width: image.naturalWidth || image.width, height: image.naturalHeight || image.height }
+        : null;
+      if (
+        overlayProviderRef.current
+        && requestedOverlayFrameRef.current !== previewFrameIndex
+      ) {
+        requestedOverlayFrameRef.current = previewFrameIndex;
+        void overlayProviderRef.current.getFrame(overallCurrentTime).then((frame) => {
+          if (requestedOverlayFrameRef.current !== previewFrameIndex) {
+            frame?.close();
+            return;
+          }
+          overlayDecodedFrameRef.current?.close();
+          overlayDecodedFrameRef.current = frame;
+        }).catch((error) => console.warn("Overlay preview frame failed:", error));
+      }
+
+      renderFrame({
+        ctx,
+        snapshot,
+        frameIndex: previewFrameIndex,
+        features: deterministicFeatures,
+        background: asAsset(bgImageRef.current),
+        overlayGraphic: asAsset(overlayGraphicRef.current),
+        centerLogo: asAsset(logoImageRef.current),
+        overlayVideoFrame: overlayDecodedFrameRef.current,
+      });
+      animFrameIdRef.current = requestAnimationFrame(render);
+      return;
+      }
+
       const timeSec = (timestamp - startTime) / 1000;
       const width = canvas.width;
       const height = canvas.height;
@@ -498,6 +947,26 @@ export function PreviewPlayer() {
       }
 
       ctx.restore();
+
+      // 5.5 Render Overlay Graphic PNG Image (Static Top Layer - Immune to Beat Effect)
+      if (overlayGraphicRef.current) {
+        const img = overlayGraphicRef.current;
+        const imgW = img.width;
+        const imgH = img.height;
+
+        const posX = (width * (renderSettings.overlayImageX ?? 50)) / 100;
+        const posY = (height * (renderSettings.overlayImageY ?? 50)) / 100;
+        const scale = (renderSettings.overlayImageScale ?? 100) / 100;
+        const opacity = (renderSettings.overlayImageOpacity ?? 100) / 100;
+
+        const drawW = imgW * scale;
+        const drawH = imgH * scale;
+
+        ctx.save();
+        ctx.globalAlpha = opacity;
+        ctx.drawImage(img, posX - drawW / 2, posY - drawH / 2, drawW, drawH);
+        ctx.restore();
+      }
 
       // 6. Flash Effect (Vignette Brightness Pulse)
       if (beatConfig.enabled && beatConfig.flash && p > 0.02) {
@@ -931,6 +1400,8 @@ export function PreviewPlayer() {
   }, [
     isPlaying,
     renderSettings,
+    visualSeed,
+    tracks,
     overlayVideos.length,
     overallCurrentTime,
     totalPlaylistDuration,
@@ -947,16 +1418,66 @@ export function PreviewPlayer() {
         crossOrigin="anonymous"
         onTimeUpdate={() => {
           if (audioRef.current) {
-            setCurrentTime(audioRef.current.currentTime);
+            const cur = audioRef.current.currentTime;
+            const dur = audioRef.current.duration;
+            setCurrentTime(cur);
+            if (
+              useProjectStore.getState().renderSettings.encoder !== "webcodecs"
+              && isRecordingRender
+              && activeRenderJobId
+              && totalPlaylistDuration > 0
+            ) {
+              const overall = trackStartTimeOffset + cur;
+              const pct = Math.min(100, Math.floor((overall / totalPlaylistDuration) * 100));
+              updateJobProgress(activeRenderJobId, {
+                job_id: activeRenderJobId,
+                progress: pct,
+                status: "rendering",
+                eta_seconds: Math.max(0, totalPlaylistDuration - overall),
+                current_time_ms: overall * 1000,
+                total_duration_ms: totalPlaylistDuration * 1000,
+                message: `Tahap 1/2: Perekaman Layar Live Canvas (${pct}%)...`,
+                stage: 1,
+              });
+
+              // Safety check: If last track reaches near end during recording, invoke handleAudioEnded
+              if (
+                currentTrackIndex === tracks.length - 1 &&
+                dur > 0 &&
+                cur >= dur - 0.15 &&
+                mediaRecorderRef.current?.state === "recording"
+              ) {
+                console.log("[REC] Safety trigger: Audio near end on last track. Finishing recording...");
+                handleAudioEnded();
+              }
+            }
           }
         }}
-        onEnded={() => {
-          if (currentTrackIndex < tracks.length - 1) {
-            setCurrentTrackIndex((prev) => prev + 1);
-          } else {
-            setIsPlaying(false);
+        onLoadedMetadata={() => {
+          if (audioRef.current && currentTrack) {
+            const realDur = audioRef.current.duration;
+            if (realDur && isFinite(realDur) && realDur > 0 && Math.abs(currentTrack.duration - realDur) > 0.1) {
+              updateTrackDuration(currentTrack.id, realDur);
+            }
           }
         }}
+        onPause={() => {
+          if (
+            useProjectStore.getState().renderSettings.encoder !== "webcodecs"
+            && isRecordingRender
+            && audioRef.current
+          ) {
+            const isNearEnd =
+              audioRef.current.ended ||
+              (audioRef.current.duration > 0 &&
+                audioRef.current.currentTime >= audioRef.current.duration - 0.5);
+            if (!isNearEnd) {
+              console.log("[REC] Unexpected pause detected during render. Resuming...");
+              audioRef.current.play().catch(() => {});
+            }
+          }
+        }}
+        onEnded={handleAudioEnded}
       />
       <video ref={videoOverlayRef} loop muted className="hidden" />
 
@@ -964,10 +1485,28 @@ export function PreviewPlayer() {
       <div className="relative w-full aspect-video bg-black flex items-center justify-center overflow-hidden">
         <canvas
           ref={canvasRef}
-          width={1280}
-          height={720}
+          width={previewSize.width}
+          height={previewSize.height}
           className="w-full h-full object-contain"
         />
+
+        {/* Recording Screen Lock Overlay Banner */}
+        {isRecordingRender && (
+          <div className="absolute inset-0 bg-black/75 backdrop-blur-md z-30 flex flex-col items-center justify-center gap-3 text-white p-6 border-2 border-red-500/60 rounded-lg pointer-events-auto">
+            <div className="flex items-center gap-2 bg-red-600 text-white font-bold px-4 py-1.5 rounded-full text-xs shadow-xl uppercase tracking-wider animate-pulse">
+              <span className="w-2.5 h-2.5 rounded-full bg-white animate-ping" />
+              <Video size={14} /> Rendering H.264 via MediaBunny (Locked)
+            </div>
+            <div className="flex items-center gap-2 text-sm text-slate-200 font-medium bg-black/50 px-4 py-2 rounded-lg border border-white/10">
+              <Lock size={16} className="text-amber-400" /> Snapshot project dikunci agar hasil export tetap sama dengan preview.
+            </div>
+            {isFinishingRecording && (
+              <div className="flex items-center gap-2 text-xs text-cyan-300 bg-cyan-950/90 px-3.5 py-1.5 rounded-md border border-cyan-500/40 animate-bounce shadow-lg">
+                <Loader2 size={14} className="animate-spin" /> Memproses output MP4...
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Live Badge Overlay */}
         <div className="absolute top-3 left-3 flex items-center gap-2 bg-black/60 backdrop-blur-md px-2.5 py-1 rounded-md border border-white/10 text-[11px] font-semibold text-white pointer-events-none">
@@ -1018,7 +1557,7 @@ export function PreviewPlayer() {
             step="0.1"
             value={overallCurrentTime}
             onChange={handleSeek}
-            disabled={tracks.length === 0}
+            disabled={isRecordingRender || tracks.length === 0}
             className="flex-1 h-1.5 bg-[var(--color-surface-2)] accent-[var(--color-accent)] rounded-lg cursor-pointer disabled:opacity-30"
           />
           <span className="text-[11px] font-mono text-[var(--color-text-muted)] w-12">
@@ -1031,7 +1570,7 @@ export function PreviewPlayer() {
           <div className="flex items-center gap-2">
             <button
               onClick={handlePrevTrack}
-              disabled={currentTrackIndex === 0 || tracks.length === 0}
+              disabled={isRecordingRender || currentTrackIndex === 0 || tracks.length === 0}
               className="p-1.5 rounded-lg text-[var(--color-text-secondary)] hover:text-white hover:bg-[var(--color-surface-2)] disabled:opacity-30 transition-all"
               title="Previous Track"
             >
@@ -1039,7 +1578,7 @@ export function PreviewPlayer() {
             </button>
             <button
               onClick={handlePlayPause}
-              disabled={tracks.length === 0}
+              disabled={isRecordingRender || tracks.length === 0}
               className="p-2 rounded-lg bg-[var(--color-accent)] hover:bg-[var(--color-accent-hover)] text-white disabled:opacity-30 transition-all shadow-md"
               title={isPlaying ? "Pause" : "Play"}
             >
@@ -1047,7 +1586,7 @@ export function PreviewPlayer() {
             </button>
             <button
               onClick={handleNextTrack}
-              disabled={currentTrackIndex >= tracks.length - 1 || tracks.length === 0}
+              disabled={isRecordingRender || currentTrackIndex >= tracks.length - 1 || tracks.length === 0}
               className="p-1.5 rounded-lg text-[var(--color-text-secondary)] hover:text-white hover:bg-[var(--color-surface-2)] disabled:opacity-30 transition-all"
               title="Next Track"
             >

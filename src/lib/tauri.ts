@@ -65,6 +65,11 @@ export interface StartRenderParams {
     output_folder: string;
     output_filename: string;
     background_image: string | null;
+    overlay_image: string | null;
+    overlay_image_x: number;
+    overlay_image_y: number;
+    overlay_image_scale: number;
+    overlay_image_opacity: number;
     center_logo: string | null;
     overlay_video: string[] | null;
     overlay_effect: string;
@@ -108,6 +113,108 @@ export async function startRender(params: StartRenderParams): Promise<string> {
     jobId: params.jobId,
     tracks: params.tracks,
     settings: params.settings,
+  });
+}
+
+export async function startCanvasRender(params: StartRenderParams): Promise<string> {
+  return invoke("start_canvas_render", {
+    jobId: params.jobId,
+    tracks: params.tracks,
+    settings: params.settings,
+  });
+}
+
+export async function pushCanvasFrameChunk(jobId: string, frameBytes: Uint8Array): Promise<void> {
+  return invoke("push_canvas_frame_chunk", {
+    jobId,
+    frameBytes: Array.from(frameBytes),
+  });
+}
+
+export async function finishCanvasRender(jobId: string): Promise<string> {
+  return invoke("finish_canvas_render", { jobId });
+}
+
+export async function initEncodedVideo(jobId: string): Promise<string> {
+  return invoke("init_encoded_video", { jobId });
+}
+
+export async function writeEncodedVideoChunk(
+  jobId: string,
+  position: number,
+  bytes: Uint8Array,
+): Promise<void> {
+  return invoke("write_encoded_video_chunk", {
+    jobId,
+    position,
+    bytes: Array.from(bytes),
+  });
+}
+
+export async function finishEncodedVideo(jobId: string): Promise<string> {
+  return invoke("finish_encoded_video", { jobId });
+}
+
+export async function abortEncodedVideo(jobId: string): Promise<void> {
+  return invoke("abort_encoded_video", { jobId });
+}
+
+export async function prepareRenderAudio(
+  jobId: string,
+  tracks: StartRenderParams["tracks"],
+  eqBands: Record<string, number>,
+  duration: number,
+): Promise<string> {
+  return invoke("prepare_render_audio", { jobId, tracks, eqBands, duration });
+}
+
+export async function muxRenderOutput(params: {
+  jobId: string;
+  audioPath: string;
+  outputFolder: string;
+  outputFilename: string;
+  width: number;
+  height: number;
+  fps: number;
+  duration: number;
+}): Promise<string> {
+  return invoke("mux_render_output", params);
+}
+
+export async function initWebmRecording(jobId: string): Promise<string> {
+  return invoke("init_webm_recording", { jobId });
+}
+
+export async function appendWebmChunk(jobId: string, chunkBytes: Uint8Array): Promise<void> {
+  return invoke("append_webm_chunk", {
+    jobId,
+    chunkBytes: Array.from(chunkBytes),
+  });
+}
+
+export async function finishWebmRecording(
+  jobId: string,
+  tracks: StartRenderParams["tracks"],
+  settings: StartRenderParams["settings"]
+): Promise<string> {
+  return invoke("finish_webm_recording", {
+    jobId,
+    tracks,
+    settings,
+  });
+}
+
+export async function saveCanvasRecording(
+  jobId: string,
+  webmBytes: Uint8Array,
+  tracks: StartRenderParams["tracks"],
+  settings: StartRenderParams["settings"]
+): Promise<string> {
+  return invoke("save_canvas_recording", {
+    jobId,
+    webmBytes: Array.from(webmBytes),
+    tracks,
+    settings,
   });
 }
 

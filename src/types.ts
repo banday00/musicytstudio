@@ -60,6 +60,11 @@ export interface RenderSettings {
   outputFolder: string;
   outputFilename: string;
   backgroundImage: string | null;
+  overlayImage: string | null;   // PNG title text / watermark graphic overlay
+  overlayImageX: number;       // 0 to 100 (% of width)
+  overlayImageY: number;       // 0 to 100 (% of height)
+  overlayImageScale: number;   // 10 to 200 (% scale)
+  overlayImageOpacity: number; // 10 to 100 (% opacity)
   centerLogo: string | null;
   overlayVideos: string[];   // multiple footage videos
   overlayEffect: OverlayEffectType;
@@ -118,6 +123,7 @@ export interface RenderJob {
   message: string;
   createdAt: number;       // timestamp
   outputFolder?: string;
+  stage?: number;          // 1 (Screen Recording) or 2 (Audio & Video Muxing)
 }
 
 export type RenderJobStatus = "waiting" | "rendering" | "done" | "error" | "cancelled";
@@ -130,6 +136,7 @@ export interface RenderProgress {
   current_time_ms: number;
   total_duration_ms: number;
   message: string;
+  stage?: number;
 }
 
 // ==========================================
@@ -179,10 +186,16 @@ export interface ProjectInfo {
 }
 
 export interface ProjectData {
+  visualSeed?: string;
   tracks: TrackItem[];
   renderSettings: Partial<RenderSettings>;
   eqBands: Record<string, number>;
   backgroundImage: string | null;
+  overlayImage?: string | null;
+  overlayImageX?: number;
+  overlayImageY?: number;
+  overlayImageScale?: number;
+  overlayImageOpacity?: number;
   centerLogo?: string | null;
   overlayVideos: string[];
 }

@@ -9,6 +9,7 @@ import type {
   BeatEffectPreset,
   OverlayEffectSettings,
 } from "../types";
+import { normalizeVisualSeed } from "../lib/render/timeline";
 import {
   EQ_PRESETS,
   BEAT_EFFECT_PRESETS,
@@ -21,6 +22,7 @@ interface ProjectStore {
   // Project State
   // ==========================================
   projectName: string;
+  visualSeed: string;
   isDirty: boolean;
   setProjectName: (name: string) => void;
   markDirty: () => void;
@@ -33,6 +35,7 @@ interface ProjectStore {
   addTracks: (tracks: TrackItem[]) => void;
   removeTrack: (id: string) => void;
   reorderTracks: (oldIndex: number, newIndex: number) => void;
+  updateTrackDuration: (id: string, duration: number) => void;
   clearTracks: () => void;
 
   // ==========================================
@@ -62,13 +65,19 @@ interface ProjectStore {
   clearOverlayVideos: () => void;
 
   // ==========================================
-  // Render Queue
+  // Render Queue & Realtime Recording
   // ==========================================
   renderJobs: RenderJob[];
   addRenderJob: (job: RenderJob) => void;
   updateJobProgress: (jobId: string, progress: RenderProgress) => void;
   removeJob: (jobId: string) => void;
   clearCompletedJobs: () => void;
+  isRecordingRender: boolean;
+  activeRenderJobId: string | null;
+  cancelRecordingSignal: number;
+  startRealtimeRecording: (jobId: string) => void;
+  stopRealtimeRecording: () => void;
+  triggerCancelRecording: () => void;
 
   // ==========================================
   // Beat Effect
@@ -94,6 +103,7 @@ interface ProjectStore {
     centerLogo?: string | null;
     overlayVideos?: string[];
     overlayVideo?: string | null; // backward compat
+    visualSeed?: string;
   }) => void;
   resetProject: () => void;
 }
@@ -105,10 +115,15 @@ const DEFAULT_EQ: Record<string, number> = {
 
 const DEFAULT_RENDER_SETTINGS: RenderSettings = {
   resolution: "1080p",
-  encoder: "libx264",
+  encoder: "webcodecs",
   outputFolder: "",
   outputFilename: "output.mp4",
   backgroundImage: null,
+  overlayImage: null,
+  overlayImageX: 50,
+  overlayImageY: 50,
+  overlayImageScale: 100,
+  overlayImageOpacity: 100,
   centerLogo: null,
   overlayVideos: [],
   overlayEffect: "none",
@@ -132,6 +147,7 @@ export const useProjectStore = create<ProjectStore>((set) => ({
   // Project State
   // ==========================================
   projectName: "Untitled Project",
+  visualSeed: normalizeVisualSeed(undefined, "Untitled Project"),
   isDirty: false,
   setProjectName: (name) => set({ projectName: name }),
   markDirty: () => set({ isDirty: true }),
@@ -158,6 +174,10 @@ export const useProjectStore = create<ProjectStore>((set) => ({
       newTracks.splice(newIndex, 0, removed);
       return { tracks: newTracks, isDirty: true };
     }),
+  updateTrackDuration: (id, duration) =>
+    set((state) => ({
+      tracks: state.tracks.map((t) => (t.id === id ? { ...t, duration } : t)),
+    })),
   clearTracks: () => set({ tracks: [], isDirty: true }),
 
   // ==========================================
@@ -300,6 +320,7 @@ export const useProjectStore = create<ProjectStore>((set) => ({
               currentTimeMs: progress.current_time_ms,
               totalDurationMs: progress.total_duration_ms,
               message: progress.message,
+              stage: progress.stage ?? (job.stage || 1),
             }
           : job
       ),
@@ -314,6 +335,15 @@ export const useProjectStore = create<ProjectStore>((set) => ({
         (j) => j.status !== "done" && j.status !== "error" && j.status !== "cancelled"
       ),
     })),
+  isRecordingRender: false,
+  activeRenderJobId: null,
+  cancelRecordingSignal: 0,
+  startRealtimeRecording: (jobId) =>
+    set({ isRecordingRender: true, activeRenderJobId: jobId }),
+  stopRealtimeRecording: () =>
+    set({ isRecordingRender: false, activeRenderJobId: null }),
+  triggerCancelRecording: () =>
+    set((state) => ({ cancelRecordingSignal: state.cancelRecordingSignal + 1 })),
 
   // ==========================================
   // Sidebar
@@ -334,6 +364,7 @@ export const useProjectStore = create<ProjectStore>((set) => ({
     }
     // Backward compat: old projects don't have beatEffect or missing beatEffect properties
     const mergedSettings = { ...DEFAULT_RENDER_SETTINGS, ...data.renderSettings };
+    mergedSettings.encoder = "webcodecs";
     mergedSettings.beatEffect = {
       ...DEFAULT_BEAT_EFFECT,
       ...(mergedSettings.beatEffect || {}),
@@ -345,6 +376,10 @@ export const useProjectStore = create<ProjectStore>((set) => ({
       };
     }
     set({
+      visualSeed: normalizeVisualSeed(
+        data.visualSeed,
+        data.tracks.map((track) => track.path).join("|") || "Untitled Project",
+      ),
       tracks: data.tracks,
       renderSettings: mergedSettings,
       eqBands: { ...DEFAULT_EQ, ...data.eqBands },
@@ -358,6 +393,7 @@ export const useProjectStore = create<ProjectStore>((set) => ({
   resetProject: () =>
     set({
       projectName: "Untitled Project",
+      visualSeed: normalizeVisualSeed(undefined, "Untitled Project"),
       isDirty: false,
       tracks: [],
       renderSettings: { ...DEFAULT_RENDER_SETTINGS },
