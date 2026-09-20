@@ -81,6 +81,7 @@ export interface StartRenderParams {
       opacity: number;
       color: string;
       react_to_beat: boolean;
+      direction?: "up" | "down";
     };
     eq_bands: Record<string, number>;
     fast_mode: boolean;

@@ -1134,6 +1134,7 @@ export function PreviewPlayer() {
         opacity: 0.7,
         color: "default",
         reactToBeat: false,
+        direction: "up",
       };
 
       if (fx && fx !== "none") {

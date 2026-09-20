@@ -387,12 +387,13 @@ export const useProjectStore = create<ProjectStore>((set) => ({
       ...DEFAULT_BEAT_EFFECT,
       ...(mergedSettings.beatEffect || {}),
     };
-    if (!mergedSettings.overlayEffectSettings) {
-      mergedSettings.overlayEffectSettings = {
-        ...DEFAULT_OVERLAY_EFFECT_SETTINGS,
-        type: mergedSettings.overlayEffect || "none",
-      };
-    }
+    // Merge nested settings as well so projects saved before the particle
+    // direction option was introduced receive the new default safely.
+    mergedSettings.overlayEffectSettings = {
+      ...DEFAULT_OVERLAY_EFFECT_SETTINGS,
+      ...(mergedSettings.overlayEffectSettings || {}),
+      type: mergedSettings.overlayEffect || "none",
+    };
     set({
       visualSeed: normalizeVisualSeed(
         data.visualSeed,

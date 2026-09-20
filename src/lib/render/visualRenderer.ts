@@ -231,6 +231,7 @@ export function renderFrame({
     width,
     height,
     snapshot.visualSeed,
+    features,
   );
 
   drawVisualizer(
@@ -241,6 +242,7 @@ export function renderFrame({
     centerLogo ? { width: centerLogo.width, height: centerLogo.height } : null,
     width,
     height,
+    timeSeconds,
   );
 
   if (settings.progressBar && duration > 0) {

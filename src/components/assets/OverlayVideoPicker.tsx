@@ -148,7 +148,7 @@ export function OverlayVideoPicker() {
           )}
         </div>
 
-        {/* 11 Particle Effect Options Grid */}
+        {/* Particle Effect Options Grid */}
         <div className="grid grid-cols-3 gap-1.5">
           {([
             { id: "none", label: "None", icon: "🚫" },
@@ -162,6 +162,7 @@ export function OverlayVideoPicker() {
             { id: "cosmic", label: "Cosmic Nebula", icon: "🌌✨" },
             { id: "cyber_rain", label: "Cyber Rain", icon: "📟" },
             { id: "hearts", label: "Hearts", icon: "💕" },
+            { id: "triangle_trails", label: "Triangle Trails", icon: "🔺" },
           ] as { id: OverlayEffectType; label: string; icon: string }[]).map((fx) => (
             <button
               key={fx.id}
@@ -197,6 +198,7 @@ export function OverlayVideoPicker() {
                       opacity: 0.7,
                       color: "default",
                       reactToBeat: true,
+                      direction: "up",
                     },
                   })
                 }
@@ -350,6 +352,40 @@ export function OverlayVideoPicker() {
                 ))}
               </div>
             </div>
+
+            {renderSettings.overlayEffect === "triangle_trails" && (
+              <div className="pt-1 border-t border-[var(--color-border)]/50">
+                <span className="text-[11px] text-[var(--color-text-muted)] block mb-1.5">
+                  Triangle Travel Direction
+                </span>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {([
+                    { id: "up", label: "Upward", icon: "↑" },
+                    { id: "down", label: "Downward", icon: "↓" },
+                  ] as const).map((direction) => (
+                    <button
+                      key={direction.id}
+                      className={`flex items-center justify-center gap-1.5 p-1.5 rounded border text-[10px] font-medium transition-all cursor-pointer ${
+                        (renderSettings.overlayEffectSettings.direction ?? "up") === direction.id
+                          ? "border-[var(--color-accent)] bg-[var(--color-accent-dim)] text-[var(--color-accent-light)] font-bold"
+                          : "border-[var(--color-border)] hover:border-[var(--color-border-hover)] text-[var(--color-text-secondary)]"
+                      }`}
+                      onClick={() =>
+                        updateRenderSettings({
+                          overlayEffectSettings: {
+                            ...renderSettings.overlayEffectSettings,
+                            direction: direction.id,
+                          },
+                        })
+                      }
+                    >
+                      <span className="text-sm">{direction.icon}</span>
+                      {direction.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>

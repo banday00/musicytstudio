@@ -24,6 +24,14 @@ export async function exportCanvasVideo(options: StartCanvasExportOptions): Prom
     onProgress,
   } = options;
 
+  // The active export path is MediaRecorder WebM. Keep the retired FFmpeg
+  // canvas path from silently dropping the newer Canvas-only effects.
+  if (renderSettings.visualizer === "radial_spectrum" || renderSettings.overlayEffect === "triangle_trails") {
+    throw new Error(
+      "Radial Spectrum dan Triangle Trails membutuhkan jalur MediaRecorder WebM.",
+    );
+  }
+
   onProgress?.(2, "Initializing Canvas Exporter...");
 
   // 1. Resolution & Framerate setup
@@ -61,6 +69,7 @@ export async function exportCanvasVideo(options: StartCanvasExportOptions): Prom
         opacity: renderSettings.overlayEffectSettings.opacity,
         color: renderSettings.overlayEffectSettings.color,
         react_to_beat: renderSettings.overlayEffectSettings.reactToBeat,
+        direction: renderSettings.overlayEffectSettings.direction,
       },
       eq_bands: options.eqBands,
       fast_mode: false,
@@ -182,6 +191,7 @@ export async function exportCanvasVideo(options: StartCanvasExportOptions): Prom
     opacity: 0.7,
     color: "default",
     reactToBeat: false,
+    direction: "up",
   };
   const pendingPushes: Promise<void>[] = [];
 

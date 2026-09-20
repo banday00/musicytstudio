@@ -17,6 +17,67 @@ function colorStyle(
   }
 }
 
+export interface RadialSpectrumBar {
+  angle: number;
+  innerRadius: number;
+  outerRadius: number;
+  amplitude: number;
+}
+
+export interface RadialSpectrumGeometry {
+  baseRadius: number;
+  logoRadius: number;
+  rotation: number;
+  pulse: number;
+  bars: RadialSpectrumBar[];
+}
+
+/**
+ * Pure geometry for the radial visualizer. Keeping this separate from Canvas
+ * drawing makes preview/export parity easy to test and keeps audio response
+ * predictable for every frame.
+ */
+export function computeRadialSpectrumGeometry(
+  features: Pick<AudioFrameFeatures, "spectrum" | "bass" | "beatEnvelope">,
+  scale: number,
+  timeSeconds: number,
+  barCount = 96,
+): RadialSpectrumGeometry {
+  const safeScale = Math.max(0.1, scale);
+  const safeBass = Math.max(0, Math.min(1, features.bass));
+  const pulse = Math.max(0, Math.min(1, features.beatEnvelope));
+  const count = Math.max(24, Math.floor(barCount));
+  const baseRadius = (112 + safeBass * 10 + pulse * 18) * safeScale;
+  const rotation = timeSeconds * 0.22 + Math.sin(timeSeconds * 0.7) * 0.025;
+  const spectrumLimit = Math.max(1, Math.min(features.spectrum.length, 192));
+  const bars = Array.from({ length: count }, (_, index) => {
+    const spectrumIndex = Math.min(
+      features.spectrum.length - 1,
+      Math.floor((index / count) * spectrumLimit),
+    );
+    const amplitude = features.spectrum.length > 0
+      ? Math.max(0, Math.min(1, (features.spectrum[spectrumIndex] ?? 0) / 255))
+      : 0;
+    const ripple = Math.sin(timeSeconds * 3.2 + index * 0.31) * 0.5 + 0.5;
+    const innerRadius = baseRadius + (ripple * 2 + pulse * 4) * safeScale;
+    const barLength = (12 + amplitude * 92 + pulse * (10 + amplitude * 22)) * safeScale;
+    return {
+      angle: rotation + (index / count) * Math.PI * 2,
+      innerRadius,
+      outerRadius: innerRadius + barLength,
+      amplitude,
+    };
+  });
+
+  return {
+    baseRadius,
+    logoRadius: baseRadius * (0.66 + pulse * 0.06),
+    rotation,
+    pulse,
+    bars,
+  };
+}
+
 export function drawVisualizer(
   ctx: CanvasContext,
   settings: RenderSettings,
@@ -25,6 +86,7 @@ export function drawVisualizer(
   logoSize: { width: number; height: number } | null,
   width: number,
   height: number,
+  timeSeconds = 0,
 ): void {
   if (settings.visualizer === "none") return;
 
@@ -97,6 +159,63 @@ export function drawVisualizer(
     }
 
     drawCircularLogo(ctx, logo, logoSize, baseRadius - 4, scale, style);
+  } else if (settings.visualizer === "radial_spectrum") {
+    const geometry = computeRadialSpectrumGeometry(features, scale, timeSeconds);
+    const gradient = ctx.createConicGradient(geometry.rotation, 0, 0);
+    gradient.addColorStop(0, "#f43f5e");
+    gradient.addColorStop(0.25, "#eab308");
+    gradient.addColorStop(0.5, "#06b6d4");
+    gradient.addColorStop(0.75, "#a855f7");
+    gradient.addColorStop(1, "#f43f5e");
+    const style = colorStyle(settings, gradient);
+
+    // A soft halo gives the beat pulse depth without obscuring the spectrum.
+    const haloRadius = geometry.baseRadius + (42 + geometry.pulse * 24) * scale;
+    const halo = ctx.createRadialGradient(0, 0, geometry.baseRadius * 0.35, 0, 0, haloRadius);
+    halo.addColorStop(0, effectColorForVisualizer(settings, 0.22 + geometry.pulse * 0.16));
+    halo.addColorStop(0.55, effectColorForVisualizer(settings, 0.08 + geometry.pulse * 0.08));
+    halo.addColorStop(1, "rgba(0, 0, 0, 0)");
+    ctx.fillStyle = halo;
+    ctx.beginPath();
+    ctx.arc(0, 0, haloRadius, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalAlpha = 0.76 + geometry.pulse * 0.2;
+    ctx.lineCap = "round";
+    for (const bar of geometry.bars) {
+      const cos = Math.cos(bar.angle);
+      const sin = Math.sin(bar.angle);
+      ctx.beginPath();
+      ctx.moveTo(cos * bar.innerRadius, sin * bar.innerRadius);
+      ctx.lineTo(cos * bar.outerRadius, sin * bar.outerRadius);
+      ctx.lineWidth = Math.max(1.5, (1.8 + bar.amplitude * 2.4 + geometry.pulse * 0.8) * scale);
+      ctx.strokeStyle = style;
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    ctx.beginPath();
+    ctx.arc(0, 0, geometry.baseRadius, 0, Math.PI * 2);
+    ctx.lineWidth = Math.max(1.5, 2.5 * scale);
+    ctx.strokeStyle = style;
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(0, 0, geometry.baseRadius * (0.9 + geometry.pulse * 0.025), 0, Math.PI * 2);
+    ctx.lineWidth = Math.max(1, 1.2 * scale);
+    ctx.globalAlpha = 0.55;
+    ctx.strokeStyle = style;
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+
+    if (!logo || !logoSize) {
+      ctx.fillStyle = "rgba(8, 13, 28, 0.82)";
+      ctx.beginPath();
+      ctx.arc(0, 0, geometry.logoRadius, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    drawCircularLogo(ctx, logo, logoSize, geometry.logoRadius, scale, style);
   } else if (settings.visualizer === "glowing_orb") {
     const radius = (60 + features.bass * 50) * scale;
     const mainColor = settings.visualizerColor === "cyan" ? "#06b6d4"
@@ -116,6 +235,18 @@ export function drawVisualizer(
   }
 
   ctx.restore();
+}
+
+function effectColorForVisualizer(settings: RenderSettings, alpha: number): string {
+  const safeAlpha = Math.max(0, Math.min(1, alpha));
+  switch (settings.visualizerColor) {
+    case "cyan": return `rgba(6, 182, 212, ${safeAlpha})`;
+    case "pink": return `rgba(236, 72, 153, ${safeAlpha})`;
+    case "gold": return `rgba(234, 179, 8, ${safeAlpha})`;
+    case "purple": return `rgba(168, 85, 247, ${safeAlpha})`;
+    case "white": return `rgba(255, 255, 255, ${safeAlpha})`;
+    default: return `rgba(99, 102, 241, ${safeAlpha})`;
+  }
 }
 
 function drawCircularLogo(

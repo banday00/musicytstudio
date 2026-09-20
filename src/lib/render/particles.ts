@@ -1,4 +1,5 @@
 import type { OverlayEffectSettings, OverlayEffectType } from "../../types";
+import type { AudioFrameFeatures } from "./types";
 
 type CanvasContext = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
 
@@ -24,6 +25,55 @@ export function particleState(
     phase,
     x: ((unit * width + timeSeconds * (13 + unit * 19)) % width + width) % width,
     y: (((1 - unit) * height + timeSeconds * (17 + unit * 23)) % height + height) % height,
+  };
+}
+
+export interface TriangleTrailState {
+  direction: "up" | "down";
+  x: number;
+  y: number;
+  size: number;
+  tailLength: number;
+  alpha: number;
+  rotation: number;
+}
+
+/** Pure, seed-stable geometry shared by preview and export. */
+export function triangleTrailState(
+  seed: string,
+  index: number,
+  timeSeconds: number,
+  width: number,
+  height: number,
+  settings: OverlayEffectSettings,
+  beatEnvelope = 0,
+): TriangleTrailState {
+  const unit = hashSeed(seed, index + 10_000);
+  const phase = unit * Math.PI * 2;
+  const direction = settings.direction ?? "up";
+  const pulse = settings.reactToBeat
+    ? Math.max(0, Math.min(1, beatEnvelope))
+    : 0;
+  const scale = Math.max(0.25, settings.size * (width / 1280));
+  const speed = (50 + (index % 15) * 5) * Math.max(0.2, settings.speed) * (1 + pulse * 0.42);
+  const tailLength = (22 + (index % 5) * 7) * scale * (1 + pulse * 1.6);
+  const cycleHeight = height + tailLength * 2;
+  const travel = (timeSeconds * speed + unit * cycleHeight) % cycleHeight;
+  const y = direction === "up"
+    ? height + tailLength - travel
+    : -tailLength + travel;
+  const x = ((unit * width + Math.sin(timeSeconds * 0.8 + phase) * width * 0.035) % width + width) % width;
+  const size = (5.5 + (index % 4) * 1.5) * scale * (1 + pulse * 0.55);
+  const alpha = (0.32 + (index % 4) * 0.11) * (1 + pulse * 0.5);
+
+  return {
+    direction,
+    x,
+    y,
+    size,
+    tailLength,
+    alpha,
+    rotation: direction === "up" ? 0 : Math.PI,
   };
 }
 
@@ -54,6 +104,7 @@ export function drawParticleEffect(
   width: number,
   height: number,
   visualSeed: string,
+  features?: Pick<AudioFrameFeatures, "beatEnvelope">,
 ): void {
   if (effect === "none") return;
 
@@ -62,8 +113,13 @@ export function drawParticleEffect(
   const size = settings.size * (width / 1280);
   const opacity = settings.opacity;
   const t = timeSeconds * speed;
+  const beatEnvelope = features?.beatEnvelope ?? 0;
 
   ctx.save();
+
+  if (effect === "triangle_trails") {
+    ctx.globalCompositeOperation = "lighter";
+  }
 
   if (effect === "light_leak") {
     const pulse = (Math.sin(t * 0.8) * 0.5 + 0.5) * 0.35 + 0.15;
@@ -200,6 +256,72 @@ export function drawParticleEffect(
       ctx.bezierCurveTo(x - heartSize, y - heartSize, x - heartSize * 1.5, y + heartSize * 0.5, x, y + heartSize * 1.5);
       ctx.bezierCurveTo(x + heartSize * 1.5, y + heartSize * 0.5, x + heartSize, y - heartSize, x, y);
       ctx.fill();
+    } else if (effect === "triangle_trails") {
+      const triangle = triangleTrailState(
+        visualSeed,
+        index,
+        timeSeconds,
+        width,
+        height,
+        settings,
+        beatEnvelope,
+      );
+      const tailY = triangle.direction === "up"
+        ? triangle.y + triangle.tailLength
+        : triangle.y - triangle.tailLength;
+      const tailColor = effectColor(
+        settings.color,
+        "rgba(125, 211, 252, ALPHA)",
+        triangle.alpha * 0.22,
+        opacity,
+      );
+      const midColor = effectColor(
+        settings.color,
+        "rgba(125, 211, 252, ALPHA)",
+        triangle.alpha * 0.48,
+        opacity,
+      );
+      const headColor = effectColor(
+        settings.color,
+        "rgba(224, 242, 254, ALPHA)",
+        triangle.alpha,
+        opacity,
+      );
+
+      // Layered strokes are cheaper than a gradient per particle while still
+      // producing a tapered luminous tail at high frame rates.
+      const dy = triangle.y - tailY;
+      const drawTailSegment = (lineWidth: number, color: string, progress: number) => {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = Math.max(1, lineWidth);
+        ctx.beginPath();
+        ctx.moveTo(triangle.x, tailY);
+        ctx.lineTo(triangle.x, tailY + dy * progress);
+        ctx.stroke();
+      };
+      ctx.lineCap = "round";
+      drawTailSegment(triangle.size * 3.2, tailColor, 0.62);
+      drawTailSegment(triangle.size * 1.8, midColor, 0.84);
+      drawTailSegment(triangle.size * 0.75, headColor, 1);
+
+      const point = triangle.size * 1.45;
+      const base = triangle.size * 0.9;
+      ctx.shadowBlur = triangle.size * 1.8;
+      ctx.shadowColor = headColor;
+      ctx.fillStyle = headColor;
+      ctx.beginPath();
+      if (triangle.direction === "up") {
+        ctx.moveTo(triangle.x, triangle.y - point);
+        ctx.lineTo(triangle.x - base, triangle.y + base * 0.75);
+        ctx.lineTo(triangle.x + base, triangle.y + base * 0.75);
+      } else {
+        ctx.moveTo(triangle.x, triangle.y + point);
+        ctx.lineTo(triangle.x - base, triangle.y - base * 0.75);
+        ctx.lineTo(triangle.x + base, triangle.y - base * 0.75);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.shadowBlur = 0;
     }
   }
 

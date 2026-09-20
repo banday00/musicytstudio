@@ -246,6 +246,7 @@ export function RenderSettings() {
             { id: "waveform", label: "Waveform", icon: "〰️" },
             { id: "eq_bars", label: "Spectrum Bars", icon: "📊" },
             { id: "circular", label: "Circular Spectrum", icon: "⭕" },
+            { id: "radial_spectrum", label: "Radial Spectrum", icon: "✦" },
             { id: "glowing_orb", label: "Glowing Orb", icon: "🔮" },
           ] as { id: VisualizerShape; label: string; icon: string }[]).map((viz) => (
             <button
@@ -384,8 +385,8 @@ export function RenderSettings() {
               </div>
             </div>
 
-            {/* Center Logo Picker (For Circular & Glowing Orb visualizers) */}
-            {(renderSettings.visualizer === "circular" || renderSettings.visualizer === "glowing_orb") && (
+            {/* Center Logo Picker (For circular visualizers & glowing orb) */}
+            {(renderSettings.visualizer === "circular" || renderSettings.visualizer === "radial_spectrum" || renderSettings.visualizer === "glowing_orb") && (
               <div className="pt-1 border-t border-[var(--color-border)]/50">
                 <span className="text-[10px] font-medium text-[var(--color-text-muted)] uppercase tracking-wide flex items-center gap-1 mb-1.5">
                   <ImageIcon size={10} /> Center Spectrum Logo

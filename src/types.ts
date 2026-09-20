@@ -16,9 +16,10 @@ export interface FootageItem {
   filename: string;
 }
 
-export type VisualizerShape = "none" | "waveform" | "eq_bars" | "circular" | "glowing_orb";
+export type VisualizerShape = "none" | "waveform" | "eq_bars" | "circular" | "radial_spectrum" | "glowing_orb";
 export type VisualizerPosition = "bottom" | "center" | "top" | "custom";
 export type VisualizerColor = "white" | "cyan" | "pink" | "gold" | "purple" | "rainbow";
+export type OverlayParticleDirection = "up" | "down";
 export type OverlayEffectType =
   | "none"
   | "dust"
@@ -30,7 +31,8 @@ export type OverlayEffectType =
   | "bubbles"
   | "cosmic"
   | "cyber_rain"
-  | "hearts";
+  | "hearts"
+  | "triangle_trails";
 
 export type OverlayEffectColor = "default" | "gold" | "cyan" | "pink" | "red" | "green" | "purple" | "white";
 
@@ -42,6 +44,7 @@ export interface OverlayEffectSettings {
   opacity: number;      // 0.1 to 1.0 (default: 0.7)
   color: OverlayEffectColor;
   reactToBeat: boolean; // pulse size/speed on bass drop
+  direction: OverlayParticleDirection;
 }
 
 export const DEFAULT_OVERLAY_EFFECT_SETTINGS: OverlayEffectSettings = {
@@ -52,6 +55,7 @@ export const DEFAULT_OVERLAY_EFFECT_SETTINGS: OverlayEffectSettings = {
   opacity: 0.7,
   color: "default",
   reactToBeat: true,
+  direction: "up",
 };
 
 export type RenderResolution = "720p" | "1080p";
